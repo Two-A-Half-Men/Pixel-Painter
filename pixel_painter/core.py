@@ -199,3 +199,4 @@ def tilt(px, g, down=False):
     if not k.any(): return out
     f = -1 if down else 1; n = px[k][:, :3].astype(np.float32) / 255 * 2 - 1; g = g[k]; g = g * np.minimum(1, 2.5 / np.maximum(np.hypot(g[:, 0], g[:, 1]), 1e-6))[:, None]; z = np.maximum(n[:, 2], .15); v = np.stack([n[:, 0] / z - g[:, 0], n[:, 1] / z - g[:, 1] * f, np.ones(len(n), np.float32)], 1)
     v /= np.linalg.norm(v, axis=1)[:, None]; out[k, :3] = np.rint((v + 1) / 2 * 255).clip(0, 255).astype(np.uint8); return out
+def luma(px): return px[..., :3].astype(np.float32) @ np.array((.299, .587, .114), np.float32)

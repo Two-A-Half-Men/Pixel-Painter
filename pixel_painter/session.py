@@ -424,10 +424,10 @@ class Session:
         im.pixels.foreach_set(s.buf.ravel()); show(im); s.dirty = None; s.unsaved = s.changed = True; s.last_flush = time.perf_counter(); s.cost = s.last_flush - now
     # ------------------------------------------------ strokes
     def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True, paint=True, maps=()):
-        """paint: change the color. maps: (image name, channels, times brush color?, value) of other textures to paint along. For a normal map: (image name, 'RELIEF', green points down?, height to add)"""
+        """paint: change the color. maps: (image name, channels, times brush color?, value) of other textures to paint along. For a normal map: (image name, 'RELIEF', green points down?, (height to add, what sets it: SHAPE, LIGHT or BOTH, darkest, lightest))"""
         s.restore(); it = s.item()
         if it.locked or not it.visible: return False
-        s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, path=[], paint=paint, maps=[], ink=None)
+        s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, paint=paint, maps=[], ink=None)
         new = []
         for n, ch, ink, v in maps:
             if bpy.data.images.get(n) is None: continue
@@ -450,11 +450,17 @@ class Session:
             B, A = k['before'], k['now']; H, W = B.shape[:2]; u0, v0, u1, v1 = R = s.map_rect(k['name'], q); yy, xx = ((np.arange(v0, v1) + .5) * s.H / H).astype(int), ((np.arange(u0, u1) + .5) * s.W / W).astype(int)
             ink = t['ink'][yy][:, xx].astype(np.float32); a = ink[..., 3] / 255 * t['mask'][yy][:, xx]; o = B[v0:v1, u0:u1].astype(np.float32)
             if B.ndim == 2:
-                o = o * (1 - a) if k['sets'] is None else np.where(a > 0, np.clip(o + k['lift'], -core.LIMIT, core.LIMIT), o); A[v0:v1, u0:u1] = np.rint(o).astype(np.int16); s.compose(k['name'], R); continue
+                o = o * (1 - a) if k['sets'] is None else np.where(a > 0, np.clip(o + s.height(k['lift'], ink, a), -core.LIMIT, core.LIMIT), o); A[v0:v1, u0:u1] = np.rint(o).astype(np.int16); s.compose(k['name'], R); continue
             if k['sets'] is None: o[..., 3:] *= (1 - a)[..., None]
             for ch, color, v in k['sets'] or ():
                 for c in ch: under = o[..., 3 + c] / 255 * (1 - a); cov = a + under; o[..., c] = ((ink[..., c] * v if color else 255 * v) * a + o[..., c] * under) / np.maximum(cov, 1e-6); o[..., 3 + c] = cov * 255
             A[v0:v1, u0:u1] = np.rint(o).clip(0, 255).astype(np.uint8); s.compose(k['name'], R)
+    @staticmethod
+    def height(lift, ink, a):
+        """how much every pixel is raised. For stamps the light parts can stand higher than the dark ones"""
+        v, how, lo, hi = lift; f = np.ones(a.shape, np.float32)
+        if how != 'SHAPE' and hi - lo >= 12: f = np.clip((core.luma(ink) - lo) / (hi - lo), 0, 1); f = f if how == 'LIGHT' else .5 + f / 2
+        return v * a * f
     def _allowed(s, xs, ys, isl):
         m = (xs >= 0) & (ys >= 0) & (xs < s.W) & (ys < s.H); xs, ys, isl = xs[m], ys[m], isl[m] if isinstance(isl, np.ndarray) else isl
         if s.st['inside'] and s.owner is not None:
@@ -484,18 +490,12 @@ class Session:
     def reset_stroke(s):
         t = s.st
         if t['r']: x0, y0, x1, y1 = t['r']; s.data[t['uid']][y0:y1, x0:x1] = t['before'][y0:y1, x0:x1]; s.touch(t['r'])
-        t['mask'][:] = False; t['r'] = None; t['path'] = []
+        t['mask'][:] = False; t['r'] = None
         for k in t['maps']: k['now'][:] = k['before']; H, W = k['now'].shape[:2]; s.compose(k['name'], (0, 0, W, H))
-    def dab(s, hits, size, shape, perfect=False, mirror=()):
+    def dab(s, hits, size, shape, mirror=()):
         o = core.brush(size, shape)
         for h in hits:
             if h is None: continue
-            P = s.st['path']; fresh = 0 <= h.x < s.W and 0 <= h.y < s.H and not s.st['mask'][h.y, h.x]
-            if perfect and size == 1 and not mirror and len(P) >= 2:                       # skip the corner of an L, but never a pixel that was already there
-                a, b = P[-2], P[-1]
-                if b[2] and abs(h.x - a[0]) == 1 and abs(h.y - a[1]) == 1 and (b[0], b[1]) in ((a[0], h.y), (h.x, a[1])):
-                    s.data[s.st['uid']][b[1], b[0]] = s.st['before'][b[1], b[0]]; s.st['mask'][b[1], b[0]] = False; s.touch((b[0], b[1], b[0] + 1, b[1] + 1)); P.pop()
-            if not P or P[-1][:2] != (h.x, h.y): P.append((h.x, h.y, fresh)); del P[:-3]
             todo = [h]
             for ax in mirror: todo += [q for q in (s.mirrored(k, ax) for k in list(todo)) if q]
             for q in todo: s.put(q.x + o[:, 0], q.y + o[:, 1], s.home(q))

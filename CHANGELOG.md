@@ -6,6 +6,14 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+### Added
+- Stamps on the normal map: left button raises, right button presses in, with a Strength slider and the choice to take the height from the stamp's shape, its brightness or both. Optionally stamps its colors in the same click
+### Removed
+- Thin corners option
+### Fixed
+- The brush no longer refuses to paint when color was turned off and no other map is on
+
 ## [0.6.1] - 2026-12-22
 ### Fixed
 - In Blender 5.3, layered roughness, metallic, emission and normals could be stored incompletely in the `.blend`, so after reopening the file they were no longer split into layers (0.5.1 and 0.6.0)

@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.6.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.7.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.6.1.zip`](dist/pixel_painter-0.6.1.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.7.0.zip`](dist/pixel_painter-0.7.0.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -29,7 +29,6 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - **Stay on this piece** locks painting to the active object; other objects are left alone even when a stroke runs over them
 - **Stop at panel edges** keeps the brush from spilling onto unrelated parts of the texture
 - **Lock transparency** repaints only pixels that already have color
-- **Thin corners** for clean 1 px outlines
 - Optional pixel grid drawn on the model
 - Padding around every UV piece is filled as you paint, so no seams show, and it never covers another model's pixels
 
@@ -72,6 +71,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - **Strength** sets how far one stroke goes; size, shape, patterns and mirror work as with the other brushes
 - Whole-pixel edges that match the texture, added on top of the normal map you already have; colors are not touched
 - **Show Normals** shows the model in plain grey, so only the relief is visible. Click again to return to the view you had
+- **Use a Stamp** (or the **Normal** box of the Stamp tool) raises or presses in the shape of any stamp, with or without its colors. The height can come from its shape, its brightness or both
 - Makes a normal map if the material has none, and follows the Normal Map node's OpenGL or DirectX setting
 - Relief never makes a false edge at UV seams
 - Belongs to the layer it is painted on, like everything else

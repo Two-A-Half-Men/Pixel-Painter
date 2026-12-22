@@ -80,8 +80,12 @@ def targets(mat, node, want):
     if 'emit' in want and not isinstance(f['emit'], str):
         st = shader(mat).inputs.get('Emission Strength')
         if st is not None and not st.links and float(st.default_value) <= 0: st.default_value = 1.
-    if 'bump' in want and not isinstance(f['bump'], str): return [(f['bump'][0].name, 'RELIEF', getattr(bump_input(shader(mat))[1], 'convention', 'OPENGL') == 'DIRECTX', float(want['bump']))], []
-    return [(f[k][0].name, f[k][1], k == 'emit', float(want[k])) for k in want if not isinstance(f[k], str)], [v for v in f.values() if isinstance(v, str)]
+    out = []
+    for k in want:
+        if isinstance(f[k], str): continue
+        if k == 'bump': out.append((f[k][0].name, 'RELIEF', getattr(bump_input(shader(mat))[1], 'convention', 'OPENGL') == 'DIRECTX', want[k] if isinstance(want[k], tuple) else (want[k], 'SHAPE', 0, 0)))
+        else: out.append((f[k][0].name, f[k][1], k == 'emit', float(want[k])))
+    return out, [v for v in f.values() if isinstance(v, str)]
 def used_by(ob, canvas, node_of):
     """images of all these maps that this object really has"""
     out = []

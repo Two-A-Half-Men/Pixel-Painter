@@ -112,12 +112,14 @@ class PP_Scene(bpy.types.PropertyGroup):
     main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
     size: IntProperty(name='Size', default=1, min=1, max=64); shape: EnumProperty(items=[('SQUARE', 'Square', ''), ('ROUND', 'Round', '')]); opacity: FloatProperty(name='Opacity', default=1, min=.01, max=1, subtype='FACTOR')
     pattern: EnumProperty(name='Pattern', items=[('SOLID', 'Solid', ''), ('CHECKER', 'Checker 50%', ''), ('LIGHT', 'Dots 25%', ''), ('SPARSE', 'Dots 12%', ''), ('HEAVY', 'Dots 75%', ''), ('LINES', 'Lines', '')])
-    perfect: BoolProperty(name='Thin corners', default=False, description='For clean outlines: skips the corner pixel where a 1 px line turns. Leave off to paint every pixel you touch'); filled: BoolProperty(name='Filled', default=False); lock_alpha: BoolProperty(name='Lock transparency', description='Only repaint pixels that already have color'); stay: BoolProperty(name='Stay on this piece', default=False, description='Lock painting to the active object. Other objects are left alone, also when a stroke runs over them', update=lambda s, c: redraw()); inside: BoolProperty(name='Stop at panel edges', default=True, description='Keep the brush from spilling onto unrelated parts of the texture')
+    filled: BoolProperty(name='Filled', default=False); lock_alpha: BoolProperty(name='Lock transparency', description='Only repaint pixels that already have color'); stay: BoolProperty(name='Stay on this piece', default=False, description='Lock painting to the active object. Other objects are left alone, also when a stroke runs over them', update=lambda s, c: redraw()); inside: BoolProperty(name='Stop at panel edges', default=True, description='Keep the brush from spilling onto unrelated parts of the texture')
     use_color: BoolProperty(name='Color', default=True, description='Paint the color. Turn off to change only roughness, metallic or emission')
     use_rough: BoolProperty(name='Paint roughness', description='Also paint roughness into the material'); rough: FloatProperty(name='Roughness', default=.5, min=0, max=1, subtype='FACTOR', description='0 is mirror smooth, 1 is fully matte')
     use_metal: BoolProperty(name='Paint metallic', description='Also paint metallic into the material'); metal: FloatProperty(name='Metallic', default=0, min=0, max=1, subtype='FACTOR', description='0 is paint, plastic or rust, 1 is bare metal')
     use_emit: BoolProperty(name='Paint emission', description='Also paint glow into the material, in the brush color'); emit: FloatProperty(name='Emission', default=1, min=0, max=1, subtype='FACTOR', description='How strongly the brush color glows. 0 removes glow')
     bump: FloatProperty(name='Strength', default=.5, min=.05, max=1, subtype='FACTOR', description='How far one stroke raises or presses in. Go over it again for more')
+    use_bump: BoolProperty(name='Stamp normals', description='Press the stamp into the normal map: left button raises, right button presses in'); stamp_color: BoolProperty(name='Stamp color too', description='Also put down the colors of the stamp, not only its relief')
+    relief: EnumProperty(name='Height from', default='BOTH', items=[('BOTH', 'Shape and brightness', 'The whole stamp stands out, its light parts most'), ('SHAPE', 'Shape only', 'The whole stamp gets the same height'), ('LIGHT', 'Brightness only', 'Light parts stand out, the darkest parts stay level')])
     mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
     ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color)
@@ -235,9 +237,10 @@ class PP_OT_stroke(bpy.types.Operator):
             self.multi = not self.two_d; self.do_pick(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
         if s.sel is not None and h and not (0 <= h.x < s.W and 0 <= h.y < s.H and s.sel[h.y, h.x]): s.sel = None; self.report({'INFO'}, 'Selection cleared')     # a click outside the box always paints
         col = rgb8(p.second if self.second else p.main) + [255]
-        self.how = (col, t == 'ERASER', p.opacity if t != 'NORMAL' else 1., p.pattern if t != 'STAMP' else 'SOLID', p.lock_alpha and t != 'NORMAL', (-1 if self.second else 1) if t == 'SHADE' else 0, pal_array(p), p.inside)
-        self.want = {k: getattr(p, k) for k, _, _ in maps.KINDS if getattr(p, 'use_' + k)} if t not in {'ERASER', 'SHADE', 'NORMAL'} else {'bump': round(p.bump * 4 * core.UNIT) * (-1 if self.second else 1)} if t == 'NORMAL' else {}; self.told = False; color = p.use_color and t != 'NORMAL' or t in {'ERASER', 'SHADE'}
-        if not color and not self.want: self.report({'WARNING'}, 'Nothing to paint: turn on Color, Roughness, Metallic or Emission'); return {'CANCELLED'}
+        self.how = (col, t == 'ERASER', p.opacity if t != 'NORMAL' else 1., p.pattern if t != 'STAMP' else 'SOLID', p.lock_alpha and t != 'NORMAL' and (p.stamp_color or not normal_stamp(p)), (-1 if self.second else 1) if t == 'SHADE' else 0, pal_array(p), p.inside)
+        lift = round(p.bump * 4 * core.UNIT) * (-1 if self.second else 1); self.want = {k: getattr(p, k) for k, _, _ in maps.KINDS if getattr(p, 'use_' + k)} if t not in {'ERASER', 'SHADE', 'NORMAL'} else {'bump': lift} if t == 'NORMAL' else {}; self.told = False; color = t in {'ERASER', 'SHADE'} or t != 'NORMAL' and (p.use_color or not self.want)
+        if normal_stamp(p) and stamps.canvas_here(c) is None:
+            a = stamps.turned(p); v = core.luma(a[a[..., 3] > 0]) if a is not None and a[..., 3].any() else np.zeros(1); self.want['bump'] = (lift, p.relief, float(v.min()), float(v.max())); color = p.stamp_color
         self.color = color; extra = self.extra(self.ob or (active_canvas(c)[0] if active_canvas(c)[2] == s.img else None), s)
         if not color and not extra: return {'CANCELLED'}
         if not s.begin(*self.how, color, extra): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
@@ -268,7 +271,7 @@ class PP_OT_stroke(bpy.types.Operator):
                 if q is None: last = None; continue
                 if last is not None and (q.x, q.y, q.isl, q.ob) == (last.x, last.y, last.isl, last.ob): continue
                 pts += self.join(last, q) if last else [q]; last = q
-            self.prev = last; self.paint(pts, p.size, p.shape, p.perfect and t == 'PENCIL' and p.opacity >= 1, self.mir)
+            self.prev = last; self.paint(pts, p.size, p.shape, self.mir)
         elif t == 'LINE':
             for k in self.sessions():
                 if k.st: k.reset_stroke()
@@ -281,7 +284,7 @@ class PP_OT_stroke(bpy.types.Operator):
                     pts += self.join(last, q) if last else [q]; last = q
                 if self.h0 and h and all(q.isl == h.isl and q.ob == h.ob for q in [self.h0] + pts) and h.ob == self.ob: pts = [Hit(x, y, h.isl, h.tri, h.co if i else self.h0.co) for i, (x, y) in enumerate(core.line(self.h0.x, self.h0.y, h.x, h.y))] if not self.mir else pts
             for q in pts: q.ob, q.s = q.ob or self.ob, q.s or self.s
-            self.paint(pts, p.size, p.shape, False, self.mir)
+            self.paint(pts, p.size, p.shape, self.mir)
         elif t in {'RECT', 'ELLIPSE'}:
             if h is None or self.h0 is None or h.isl != self.h0.isl: return
             s.reset_stroke(); q = self.shape(h); o = core.brush(p.size if not p.filled else 1, p.shape); a = np.array(q).reshape(-1, 2); a = (a[:, None] + o[None]).reshape(-1, 2); s.put(a[:, 0], a[:, 1], h.isl)
@@ -732,6 +735,10 @@ def unclay(h, key):
     if was:
         for k, v in was['light'].items(): setattr(h, k, v)
         h.type = was['type']
+class PP_OT_stamp_normals(Base, bpy.types.Operator):
+    """Switch to the Stamp tool and let it raise or press in the normal map in the shape of your stamp"""
+    bl_idname = 'pixel_painter.stamp_normals'; bl_label = 'Use a Stamp'
+    def execute(self, c): p = P(c); p.tool = 'STAMP'; p.use_bump = True; p.stamp_color = False; redraw(); return {'FINISHED'}
 class PP_OT_see(Base, bpy.types.Operator):
     """Show the model in plain grey, so you see exactly what the normal map does. Click again to go back"""
     bl_idname = 'pixel_painter.see_normals'; bl_label = 'Show Normals'
@@ -861,7 +868,7 @@ def label(c, x, y):
         it = s.item()
         if it.locked: w.append('layer is locked')
         if not it.visible: w.append('layer is hidden')
-    if p.tool == 'NORMAL' and flat_now(c): w.append('normals do not show in this view: press Show Normals')
+    if (p.tool == 'NORMAL' or normal_stamp(p) and not p.stamp_color) and flat_now(c): w.append('normals do not show in this view: press Show Normals')
     if c.area.type == 'VIEW_3D' and clay(c.space_data.shading): w.append('showing normals only')
     if p.lock_alpha: w.append('transparency locked')
     f = 0; k = c.preferences.system.ui_scale; blf.size(f, 13 * k); blf.enable(f, blf.SHADOW); blf.shadow(f, 5, 0, 0, 0, 1)
@@ -883,14 +890,18 @@ def draw_2d():
 # ---------------------------------------------------------------- interface
 def header(c, l):
     p = P(c); l.prop(p, 'tool', text=''); r = l.row(align=True); r.scale_x = .5; r.prop(p, 'main', text=''); r.prop(p, 'second', text=''); l.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); l.prop(p, 'size'); l.prop(p, 'pattern', text='')
-    if p.tool == 'NORMAL':
+    if p.tool == 'NORMAL' or normal_stamp(p):
         l.prop(p, 'bump')
         if c.area.type == 'VIEW_3D': l.operator('pixel_painter.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
 class PP_UL_layers(bpy.types.UIList):
     def draw_item(self, c, l, data, it, ic, ad, an): r = l.row(align=True); r.prop(it, 'visible', text='', emboss=False, icon='HIDE_OFF' if it.visible else 'HIDE_ON'); r.prop(it, 'name', text='', emboss=False); r.prop(it, 'locked', text='', emboss=False, icon='LOCKED' if it.locked else 'UNLOCKED')
     def filter_items(self, c, data, prop): n = len(getattr(data, prop)); return [], [n - 1 - i for i in range(n)]
 class Panel: bl_region_type = 'UI'; bl_category = 'Pixel Painter'
+def normal_stamp(p): return p.tool == 'STAMP' and p.use_bump
 def flat_now(c): return c.area is not None and c.area.type == 'VIEW_3D' and c.space_data.shading.type in {'SOLID', 'WIREFRAME'}
+def ui_relief(l, p):
+    r = l.row(align=True); r.prop(p, 'use_bump', text=''); r = r.row(align=True); r.active = p.use_bump; r.prop(p, 'bump', text='Normal')
+    if p.use_bump: l.prop(p, 'relief', text=''); l.prop(p, 'stamp_color')
 def ui_main(self, c):
     l = self.layout; p = P(c); s = session.S; ob, node, img = active_canvas(c)
     if c.area.type == 'IMAGE_EDITOR' and c.space_data.image: img = c.space_data.image
@@ -913,15 +924,17 @@ def ui_brush(self, c):
     if t not in {'PICK', 'SELECT', 'SHADE', 'NORMAL'}: q.prop(p, 'opacity')
     if t not in {'PICK', 'SELECT', 'SHADE', 'NORMAL', 'ERASER'} and stamps.canvas_here(c) is None:
         for k, n, _ in maps.KINDS: r = q.row(align=True); r.prop(p, 'use_' + k, text=''); r = r.row(align=True); r.active = getattr(p, 'use_' + k); r.prop(p, k)
+        if t == 'STAMP':
+            ui_relief(q, p)
         if any(getattr(p, 'use_' + k) for k, _, _ in maps.KINDS):
-            q.prop(p, 'use_color', text='Paint color too')
-            if c.area.type == 'VIEW_3D' and c.space_data.shading.type == 'SOLID': q.label(text='Shows in Material Preview', icon='INFO')
+            if not normal_stamp(p): q.prop(p, 'use_color', text='Paint color too')
+            if not normal_stamp(p) and c.area.type == 'VIEW_3D' and c.space_data.shading.type == 'SOLID': q.label(text='Shows in Material Preview', icon='INFO')
     if t not in {'PICK', 'SELECT', 'STAMP'}: q.prop(p, 'pattern', text='')
-    if t == 'PENCIL': l.prop(p, 'perfect')
     if t in {'RECT', 'ELLIPSE'}: l.prop(p, 'filled')
     if t == 'FILL': l.prop(p, 'fill', text=''); l.prop(p, 'tol')
     if t == 'SHADE': l.label(text='Left: lighter   Right: darker'); l.label(text='Stops at the ends of a color family')
-    if t == 'NORMAL':
+    if t == 'NORMAL': l.operator('pixel_painter.stamp_normals', icon='IMAGE_DATA')
+    if t == 'NORMAL' or normal_stamp(p):
         l.label(text='Left: raise   Right: press in')
         if flat_now(c): l.label(text='Normals do not show in this view', icon='INFO')
         if c.area.type == 'VIEW_3D': l.operator('pixel_painter.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
@@ -992,7 +1005,7 @@ def keeper():
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def first(): default_palette()
 
-CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():

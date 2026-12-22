@@ -366,10 +366,11 @@ def ghost_shader():
     return GHOST['sh']
 def will_paint(a, s, h, p):
     """the part of a stamp that a click here really puts down: inside the selection and, with Lock transparency, on colored pixels"""
-    if (s.sel is None or not s.sel[h.y % s.H, h.x % s.W]) and not p.lock_alpha: return a
+    lock = p.lock_alpha and (p.stamp_color or not p.use_bump)
+    if (s.sel is None or not s.sel[h.y % s.H, h.x % s.W]) and not lock: return a
     x, y, w, k = session.footprint(h, (a.shape[1], a.shape[0])); a = a.copy(); Y, X = np.mgrid[y:y + k, x:x + w]; ok = (X >= 0) & (Y >= 0) & (X < s.W) & (Y < s.H); X, Y = X.clip(0, s.W - 1), Y.clip(0, s.H - 1)
     if s.sel is not None and s.sel[h.y % s.H, h.x % s.W]: ok &= s.sel[Y, X]
-    if p.lock_alpha and len(s.img.pixel_painter.layers): ok &= s.cur[Y, X, 3] > 0
+    if lock and len(s.img.pixel_painter.layers): ok &= s.cur[Y, X, 3] > 0
     a[~ok] = 0; return a
 def ghost_faces(s, h, size, p, eye, ortho):
     """the faces the stamp lands on, with stamp pixels as texture coordinates. eye: camera position (or direction) in object space"""
@@ -430,7 +431,7 @@ def ui_stamps(self, c):
         if i != im: b = l.box().row(align=True); b.label(text='Open canvas: ' + i.pixel_painter.stamp_name, icon='GREASEPENCIL'); b.operator('pixel_painter.stamp_open', text='Show').img = i.name; b.operator('pixel_painter.stamp_discard', text='', icon='X').img = i.name
     a = pixels(p.stamp_id, p); b = l.box()
     if a is None: b.label(text='No stamp chosen')
-    else: b.template_icon(icon_value=icon(p.stamp_id, p), scale=6); r = b.row(); r.label(text=label(p.stamp_id)); r.label(text='%d x %d' % (a.shape[1], a.shape[0])); r = b.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
+    else: b.template_icon(icon_value=icon(p.stamp_id, p), scale=6); r = b.row(); r.label(text=label(p.stamp_id)); r.label(text='%d x %d' % (a.shape[1], a.shape[0])); r = b.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True); pp().ui_relief(b.column(align=True), p)
 def row(l, k, p, n):
     r = l.row(align=True); r.operator('pixel_painter.stamp_use', text=n, icon_value=icon(k, p), depress=p.stamp_id == k).key = k; r.operator('pixel_painter.stamp_edit', text='', icon='GREASEPENCIL').key = k; return r
 def ui_mine(self, c):
