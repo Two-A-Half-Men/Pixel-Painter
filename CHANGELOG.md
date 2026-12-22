@@ -6,6 +6,13 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-22
+### Added
+- Normal brush (J): works like Shade on the normal map. Left button raises, right button presses in, with a Strength slider
+- Show Normals: a plain grey view that shows only the relief, and returns to the view you had
+- Normals are part of the layer they are painted on: hide, opacity, order, merge, duplicate, delete and the eraser apply to them
+- Pixel Unwrap and Save PNG include painted normals
+
 ## [0.5.1] - 2026-12-22
 ### Changed
 - Roughness, metallic and emission are now part of the layer they are painted on. Hiding a layer hides its shine and glow, and layer opacity, order, merge, duplicate, delete and the eraser apply to them too

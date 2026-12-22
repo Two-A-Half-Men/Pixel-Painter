@@ -4,6 +4,7 @@ import bpy, os, re, numpy as np
 from . import session
 
 KINDS = [('rough', 'Roughness', 'Roughness'), ('metal', 'Metallic', 'Metallic'), ('emit', 'Emission', 'Emission Color')]        # setting, label, shader input
+ALL = KINDS + [('bump', 'Normal', 'Normal')]
 
 def shader(mat): return next((n for n in mat.node_tree.nodes if n.type == 'BSDF_PRINCIPLED'), None) if mat and mat.node_tree else None
 def source(sock):
@@ -16,11 +17,17 @@ def source(sock):
     return None, None
 def find(mat, kind, canvas):
     """(image, channels) of a map, None when the input is free, or a text saying why it cannot be painted"""
-    b = shader(mat); lab, inp = next((l, i) for k, l, i in KINDS if k == kind)
+    b = shader(mat); lab, inp = next((l, i) for k, l, i in ALL if k == kind)
     if b is None: return '%s needs a Principled BSDF material' % lab
     s = b.inputs.get(inp) or b.inputs.get('Emission')
     if s is None: return '%s is not part of this material' % lab
     n, o = source(s); ch = (0, 1, 2)
+    if kind == 'bump':
+        s, k = bump_input(b); n, o = source(s)
+        if k is not None:
+            if k.space != 'TANGENT': return 'The normal map of this material is not a tangent space map'
+            n, o = source(k.inputs['Color'])
+        elif n is not None: return 'Normal comes from other nodes in this material, not directly from a normal map'
     if n is None: return None
     if n.type in {'SEPARATE_COLOR', 'SEPRGB'} and getattr(n, 'mode', 'RGB') == 'RGB' and kind != 'emit': ch = (min(list(n.outputs).index(o), 2),); n, o = source(n.inputs[0])
     if n is None or n.type != 'TEX_IMAGE' or n.image is None: return '%s comes from other nodes in this material, not directly from a texture' % lab
@@ -28,6 +35,11 @@ def find(mat, kind, canvas):
     if i == canvas: return '%s uses the color texture itself' % lab
     if i.library or i.source not in {'FILE', 'GENERATED'} or i.is_float or i.channels != 4 or not i.size[0] or max(i.size) > 4096: return 'The %s texture %s cannot be painted (it needs to be a normal 8-bit image)' % (lab.lower(), i.name)
     return i, ch
+def bump_input(b):
+    """where a normal map plugs in (behind Bump nodes, if any) and the Normal Map node that is there"""
+    s = b.inputs['Normal']; n = source(s)[0]
+    while n is not None and n.type == 'BUMP': s = n.inputs['Normal']; n = source(s)[0]
+    return s, n if n is not None and n.type == 'NORMAL_MAP' else None
 def fresh(name):
     k = name; i = 2; b, x = os.path.splitext(name)
     while k in bpy.data.images: k = '%s_%d%s' % (b, i, x); i += 1
@@ -53,6 +65,10 @@ def make(mat, kinds, node):
         e = b.inputs.get('Emission Color') or b.inputs['Emission']; st = b.inputs.get('Emission Strength'); on = st is None or float(st.default_value) > 0; c = list(e.default_value)[:3] if on else (0, 0, 0)
         g = [12.92 * v if v <= .0031308 else 1.055 * v ** (1 / 2.4) - .055 for v in c]; t = tex(n + '_E', g, -600, True); nt.links.new(t.outputs[0], e)
         if st is not None and not st.links and not on: st.default_value = 1.
+    if 'bump' in kinds:
+        s, k = bump_input(b); t = tex(n + '_N', (128 / 255, 128 / 255, 1), -900, False)
+        if k is None: k = nt.nodes.new('ShaderNodeNormalMap'); k.location = (t.location.x + 280, t.location.y); nt.links.new(k.outputs[0], s)
+        nt.links.new(t.outputs[0], k.inputs['Color'])
     nt.nodes.active = keep
 def targets(mat, node, want):
     """want: {kind: value}. Returns [(image name, channels, value or None for 'brush color x value', value)] and a list of problems"""
@@ -64,14 +80,15 @@ def targets(mat, node, want):
     if 'emit' in want and not isinstance(f['emit'], str):
         st = shader(mat).inputs.get('Emission Strength')
         if st is not None and not st.links and float(st.default_value) <= 0: st.default_value = 1.
+    if 'bump' in want and not isinstance(f['bump'], str): return [(f['bump'][0].name, 'RELIEF', getattr(bump_input(shader(mat))[1], 'convention', 'OPENGL') == 'DIRECTX', float(want['bump']))], []
     return [(f[k][0].name, f[k][1], k == 'emit', float(want[k])) for k in want if not isinstance(f[k], str)], [v for v in f.values() if isinstance(v, str)]
 def used_by(ob, canvas, node_of):
-    """images of all three maps that this object really has"""
+    """images of all these maps that this object really has"""
     out = []
     for m in ob.material_slots:
         n = node_of(m.material)
         if n is None or n.image != canvas: continue
-        for k, _, _ in KINDS:
+        for k, _, _ in ALL:
             f = find(m.material, k, canvas)
             if isinstance(f, tuple) and f[0] not in out: out.append(f[0])
     return out

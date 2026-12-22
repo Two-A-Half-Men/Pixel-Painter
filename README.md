@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.5.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.6.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.5.1.zip`](dist/pixel_painter-0.5.1.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.6.0.zip`](dist/pixel_painter-0.6.0.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -21,7 +21,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 
 ### Painting
 - Paint in the 3D View or in the Image Editor
-- One drag can run across several models with the pencil, eraser, shade and line tools, and may start in empty space
+- One drag can run across several models with the pencil, eraser, shade, normal and line tools, and may start in empty space
 - Outline that shows exactly which pixels the brush will hit, on any model you can paint
 - Square and round brushes, 1 to 64 px, with opacity
 - Patterns: solid, checker, 12%, 25% and 75% dots, lines
@@ -43,6 +43,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 | Ellipse | O | Outline or filled |
 | Fill | G | Connected area, same color everywhere, or the whole piece |
 | Shade | H | Left button lighter, right button darker, within a color family |
+| Normal | J | Like Shade, for the normal map: left button raises, right button presses in |
 | Stamp | K | Places one of your stamps, a built-in one (biohazard, bolt, bolted plate, vent, hazard stripes, arrow) or copied pixels |
 | Pick | I | Picks a color (Alt+click works in every tool) |
 | Select | M | Box selection; painting stays inside it |
@@ -66,6 +67,15 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - Emission glows in the brush color; 0 removes glow
 - Save PNG can save the painted maps next to the color texture
 
+### Normal brush
+- Works like Shade: left button raises, right button presses in, one step per stroke, up to a limit so it never flips inside out
+- **Strength** sets how far one stroke goes; size, shape, patterns and mirror work as with the other brushes
+- Whole-pixel edges that match the texture, added on top of the normal map you already have; colors are not touched
+- **Show Normals** shows the model in plain grey, so only the relief is visible. Click again to return to the view you had
+- Makes a normal map if the material has none, and follows the Normal Map node's OpenGL or DirectX setting
+- Relief never makes a false edge at UV seams
+- Belongs to the layer it is painted on, like everything else
+
 ### Colors
 - Main and second color on the left and right mouse buttons
 - 36-color starter palette and a grey palette
@@ -76,7 +86,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 ### Layers
 - Add, delete, duplicate, reorder, merge down, hide, lock, rename
 - Opacity and blend modes: normal, multiply, screen, add, overlay
-- Roughness, metallic and emission belong to the layer they were painted on: hiding, fading, moving, merging, duplicating, deleting and erasing a layer applies to them too (blend modes only affect color)
+- Roughness, metallic, emission and normals belong to the layer they were painted on: hiding, fading, moving, merging, duplicating, deleting and erasing a layer applies to them too (blend modes only affect color)
 - Saved inside the `.blend`
 - Changes made to the texture in other tools are kept as a separate layer (textures up to 1024 x 1024)
 
@@ -110,7 +120,9 @@ On palette swatches: click sets the main color, Shift+click the second, Ctrl+cli
 ## Good to know
 
 - The PNG on disk only changes when you press Save PNG.
-- Roughness, metallic and emission show in Material Preview and Rendered, not in Flat View.
+- Roughness, metallic, emission and normals show in Material Preview and Rendered, not in Flat View.
+- The normal brush needs a tangent space normal map connected directly to a Normal Map node.
+- Unreal Engine expects DirectX normal maps: for a saved OpenGL map, turn on **Flip Green Channel** in the texture's settings.
 - Pieces that share UV space change together. Pixel Unwrap gives each its own space.
 - Snapping UVs can shift paint by up to half a pixel.
 - A model without a color texture blocks the brush.
