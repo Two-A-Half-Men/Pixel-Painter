@@ -87,6 +87,23 @@ def canvas_node(mat):
     if a and a.type == 'TEX_IMAGE' and a.image: return a
     return next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image), None)
 
+MARK = 'pixel_painter_alpha'
+def see_through(canvas, on, natural):
+    """let empty pixels show as see-through instead of black. The material goes back to how it was once nothing is empty.
+    natural: the texture came with transparency of its own, which the material may leave out on purpose"""
+    done = set()
+    for ob in bpy.data.objects:
+        for m in (k.material for k in ob.material_slots) if ob.type == 'MESH' else ():
+            if m is None or m.name in done or m.library: continue
+            done.add(m.name); n = canvas_node(m)
+            if n is None or n.image != canvas: continue
+            a = next((k.inputs['Alpha'] for k in m.node_tree.nodes if k.type == 'BSDF_PRINCIPLED'), None); mine = m.get(MARK)
+            if a is None: continue
+            if on and not mine and not natural and not a.links and a.default_value >= 1: m.node_tree.links.new(n.outputs['Alpha'], a); m[MARK] = True
+            elif mine and not on:
+                for l in list(a.links):
+                    if l.from_node == n: m.node_tree.links.remove(l)
+                del m[MARK]
 def footprint(h, size):
     """pixels under the cursor: x, y, width, height. size: brush size, or (width, height) of a stamp"""
     if isinstance(size, tuple): return h.x - size[0] // 2, h.y - size[1] // 2, *size
@@ -97,7 +114,7 @@ class Hit:
 
 class Session:
     def __init__(s, img, ob):
-        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.root = {}; s.neutral = {}; s.anew = []; s.stale = False; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
+        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.root = {}; s.neutral = {}; s.anew = []; s.holes = None; s.natural = None; s.stale = False; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
         s.bvh = None; s.owner = None; s.grid_share = None; s.bleed = None; s.load_layers(img); s.out = read(img); s.buf = s.out.astype(np.float32) / 255
         s.load_maps()
         if ob: s.use(ob)
@@ -454,6 +471,15 @@ class Session:
         for t, f in (s.pads() if bleed and force else ()):
             s.out.reshape(-1, 4)[t] = s.out.reshape(-1, 4)[f]; s.buf.reshape(-1, 4)[t] = s.buf.reshape(-1, 4)[f]
         im.pixels.foreach_set(s.buf.ravel()); show(im); s.dirty = None; s.unsaved = s.changed = True; s.last_flush = time.perf_counter(); s.cost = s.last_flush - now
+        if force: s.alpha()
+    def alpha(s):
+        """does the model have empty pixels now?"""
+        G = [g['owner'] for _, g in s.geos.values() if g['owner'] is not None]
+        if not G or s.st is not None: return
+        own = np.any([g >= 0 for g in G], 0); h = bool((s.out[..., 3][own] < 255).any())
+        if s.natural is None: d = s.data.get(s.img.pixel_painter.layers[0].uid) if len(s.img.pixel_painter.layers) else None; s.natural = bool(h and d is not None and (d[..., 3][own] < 255).any())
+        if h or s.holes is not False: see_through(s.img, h, s.natural)
+        s.holes = h
     # ------------------------------------------------ strokes
     def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True, paint=True, maps=()):
         """paint: change the color. maps: (image name, channels, times brush color?, value) of other textures to paint along. For a normal map: (image name, 'RELIEF', green points down?, (height to add, what sets it: SHAPE, LIGHT or BOTH, darkest, lightest))"""

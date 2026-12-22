@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-22
+### Fixed
+- Empty pixels are see-through on the model instead of black, for example a new layer with Base hidden
+
 ## [0.7.2] - 2026-12-22
 ### Fixed
 - Every layer now holds its own roughness, metallic, emission and normals, including Base: the textures the material came with belong to it. Before, they kept showing when Base was hidden
