@@ -81,7 +81,8 @@ def problem(img):
 def attach(img, ob, node=None, check=True):
     """the session of a texture, looking at one of the objects that use it"""
     if node and node.interpolation != 'Closest' and not node.id_data.library: node.interpolation = 'Closest'
-    s = session.POOL.get(img.name)
+    session.settle(); s = session.POOL.get(img.name)
+    if s is not None and s.img != img: s = None
     if s is None: s = renamed(img)
     if s and ((s.W, s.H) != tuple(img.size) or s.st is None and not len(img.pixel_painter.layers) and not np.array_equal(session.read(img), s.out)): s = None       # another image took this name
     if s is None:
@@ -95,15 +96,16 @@ def attach(img, ob, node=None, check=True):
 
 def renamed(img):
     """the session of a texture that got a new name"""
+    session.settle(); s = session.POOL.get(img.name)
+    if s: return s
     u = {i.uid for i in img.pixel_painter.layers}
     for n, s in list(session.POOL.items()):
-        if u and u == set(s.data) and n not in bpy.data.images:
-            del session.POOL[n]; s.img_name = img.name; session.POOL[img.name] = s
-            for g in session.LOG + session.REDO: g['names'] = [img.name if k == n else k for k in g['names']]
-            return s
+        if u and u == set(s.data) and s.img is None:
+            s.uid = session.ident(img); session.settle(); return session.POOL.get(img.name)
 def close(): session.S = None
 def forget(): PUSH[0] = 0.; session.S = None; session.POOL.clear(); session.LOG.clear(); session.REDO.clear()
 def store_all():
+    session.settle()
     for s in list(session.POOL.values()):
         if s.img and s.st is None and s.changed: s.store()
 
@@ -116,18 +118,19 @@ def adopt(s):
         if s.st is None: s.compose(n)
     if s.st is None: s.flush_maps()
 def refresh(self=None, c=None):
-    s = session.S
+    session.settle(); s = session.S
     if session.QUIET[0]: return
     if s and s.img and s.st is None:
         adopt(s); s.absorb(); s.remember(); s.touch_all(); s.flush(True); redraw()
 
 # ---------------------------------------------------------------- data
 class PP_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
+class PP_Ref(bpy.types.PropertyGroup): img: PointerProperty(type=bpy.types.Image)                                             # (name is built in)
 class PP_Layer(bpy.types.PropertyGroup):
-    uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
+    ref: PointerProperty(type=bpy.types.Image); uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
     visible: BoolProperty(default=True, update=refresh, description='Show this layer'); opacity: FloatProperty(default=1, min=0, max=1, subtype='FACTOR', update=refresh)
     mode: EnumProperty(items=[('NORMAL', 'Normal', ''), ('MULTIPLY', 'Multiply', 'Good for shadows'), ('SCREEN', 'Screen', 'Good for glow'), ('ADD', 'Add', ''), ('OVERLAY', 'Overlay', '')], update=refresh)
-class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty(); painted: BoolProperty()
+class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); refs: CollectionProperty(type=PP_Ref); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty(); painted: BoolProperty()
 class PP_Scene(bpy.types.PropertyGroup):
     tool: EnumProperty(items=TOOLS); last: StringProperty(default='PENCIL')
     main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
@@ -410,7 +413,7 @@ def push(c):
     PUSH[0] = time.perf_counter() - t
 def step(c, again=False):
     """undo or redo the newest stroke, whatever object it is on"""
-    A, B = (session.REDO, session.LOG) if again else (session.LOG, session.REDO)
+    session.settle(); A, B = (session.REDO, session.LOG) if again else (session.LOG, session.REDO)
     while A:
         g = A.pop(); names = []
         for n in g['names']:
@@ -585,8 +588,11 @@ class PP_OT_setup(bpy.types.Operator):
         else: ob.material_slots[ob.active_material_index].material = m
         self.report({'INFO'}, msg); redraw(); return {'FINISHED'}
 # ---------------------------------------------------------------- UVs
+def found(coll, name, u):
+    """the thing with this name, or the same thing under the name it has now"""
+    i = coll.get(name); return i if i is not None and session.ident(i) == u else next((k for k in coll if session.ident(k) == u), i)
 def geo_state(obs, img):
-    return dict(uv={o.name: unwrap.get_uv(o.data) for o in obs}, mats={o.name: [k.material.name if k.material else '' for k in o.material_slots] for o in obs}, img=img.name)
+    return dict(ids={o.name: session.ident(o) for o in obs}, mids={o.name: [session.ident(k.material) if k.material else 0 for k in o.material_slots] for o in obs}, iid=session.ident(img), uv={o.name: unwrap.get_uv(o.data) for o in obs}, mats={o.name: [k.material.name if k.material else '' for k in o.material_slots] for o in obs}, img=img.name)
 def show_image(old, new):
     for w in bpy.context.window_manager.windows:
         for a in w.screen.areas:
@@ -595,11 +601,11 @@ def geo_step(c, s, again):
     """undo or redo a UV change. Its strokes live with the texture it belonged to. Returns the name of that texture"""
     e = (s.redo_stack if again else s.undo_stack).pop(); d = e[2] if again else e[1]; was = s.img; obs = []
     for n, a in d['uv'].items():
-        ob = bpy.data.objects.get(n)
+        ob = found(bpy.data.objects, n, d['ids'][n])
         if ob and ob.data.uv_layers.active and len(ob.data.loops) * 2 == len(a): unwrap.set_uv(ob.data, a); obs.append(ob)
         for i, m in enumerate(d['mats'].get(n, []) if ob else []):
-            if i < len(ob.material_slots) and (m == '' or m in bpy.data.materials): ob.material_slots[i].material = bpy.data.materials.get(m)
-    new = bpy.data.images.get(d['img'])
+            if i < len(ob.material_slots) and (m == '' or found(bpy.data.materials, m, d['mids'][n][i])): ob.material_slots[i].material = found(bpy.data.materials, m, d['mids'][n][i]) if m else None
+    new = found(bpy.data.images, d['img'], d['iid'])
     if new is None: return s.img_name
     if was and new != was: show_image(was, new)
     q = attach(new, next((o for o in obs if canvas_of(o)[1] == new), None)); (q.undo_stack if again else q.redo_stack).append(e); k = q.unsaved; q.touch_all(); q.flush(True); q.unsaved = k
@@ -743,7 +749,7 @@ def carry(ob, canvas, old, W, H, layers, active, s):
     if len(layers) > 1 or s.mbase or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
         p = k.pixel_painter
         for q, d in layers:
-            it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
+            it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
         p.active = active; p.check = session.checksum(session.read(k)); z = {}
         for n, a in s.mbase.items():
             im = bpy.data.images.get(n)
@@ -758,7 +764,7 @@ def carry(ob, canvas, old, W, H, layers, active, s):
                 if d is not None and d.ndim == 2:
                     if d.any(): u = (d.astype(np.int32) + 32768).astype(np.uint16); v = mv.move(np.dstack([u >> 8, u & 255, u * 0, u * 0]).astype(np.uint8), w2, h2, use[im], (128, 0, 0, 0)).astype(np.int32); z['l|%d|%s' % (j, m2.name)] = (v[..., 0] * 256 + v[..., 1] - 32768).astype(np.int16)
                 elif d is not None and d[..., 3:].any(): v, c = [mv.move(np.dstack([x, np.full(x.shape[:2], 255, np.uint8)]), w2, h2, use[im], (0, 0, 0, 0))[..., :3] for x in (d[..., :3], d[..., 3:])]; z['l|%d|%s' % (j, m2.name)] = np.dstack([v, c])
-        if z: k['pixel_painter_maps'] = session.pack(z)
+        if z: k['pixel_painter_maps'] = session.pack(z); session.link_maps(k, [q[2:] for q in z if q[:2] == 'b|'])
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
@@ -800,10 +806,8 @@ class PP_OT_save(bpy.types.Operator, ExportHelper):
         self.report({'INFO'}, 'Saved ' + ', '.join(done)); return {'FINISHED'}
 def write_png(path, a, srgb=True):
     """exact pixels, no color conversion"""
-    import zlib, struct
-    ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff); opaque = bool((a[..., 3] == 255).all()); q = a[::-1, :, :3 if opaque else 4]; H, W = q.shape[:2]; raw = np.concatenate([np.zeros((H, 1), np.uint8), q.reshape(H, -1)], 1).tobytes()
     tmp = path + '.tmp'
-    with open(tmp, 'wb') as f: f.write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2 if opaque else 6, 0, 0, 0)) + (ch(b'sRGB', b'\0') if srgb else b'') + ch(b'IDAT', zlib.compress(raw, 9)) + ch(b'IEND', b''))
+    with open(tmp, 'wb') as f: f.write(core.png(a, srgb))
     try: os.replace(tmp, path)
     except OSError:
         os.remove(tmp); raise
@@ -1135,6 +1139,7 @@ def on_redo(*a): follow(True)
 def follow(again):
     """Blender's undo can roll back the layer lists and pixels of every texture; the sessions put them back"""
     try:
+        session.settle()
         for s in session.POOL.values():
             s.st = None
             if s.img: s.restore()
@@ -1161,7 +1166,7 @@ def keeper():
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def first(): default_palette()
 
-CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PP_Color, PP_Ref, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():

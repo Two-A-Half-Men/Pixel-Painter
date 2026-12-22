@@ -200,3 +200,9 @@ def tilt(px, g, down=False):
     f = -1 if down else 1; n = px[k][:, :3].astype(np.float32) / 255 * 2 - 1; g = g[k]; g = g * np.minimum(1, 2.5 / np.maximum(np.hypot(g[:, 0], g[:, 1]), 1e-6))[:, None]; z = np.maximum(n[:, 2], .15); v = np.stack([n[:, 0] / z - g[:, 0], n[:, 1] / z - g[:, 1] * f, np.ones(len(n), np.float32)], 1)
     v /= np.linalg.norm(v, axis=1)[:, None]; out[k, :3] = np.rint((v + 1) / 2 * 255).clip(0, 255).astype(np.uint8); return out
 def luma(px): return px[..., :3].astype(np.float32) @ np.array((.299, .587, .114), np.float32)
+
+def png(a, srgb=True, alpha=None):
+    """exact pixels as a PNG file, no color conversion. alpha: keep the fourth channel (default: only when it is used)"""
+    import zlib, struct
+    ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff); full = bool((a[..., 3] < 255).any()) if alpha is None else alpha; q = a[::-1, :, :4 if full else 3]; H, W = q.shape[:2]; raw = np.concatenate([np.zeros((H, 1), np.uint8), q.reshape(H, -1)], 1).tobytes()
+    return b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 6 if full else 2, 0, 0, 0)) + (ch(b'sRGB', b'\0') if srgb else b'') + ch(b'IDAT', zlib.compress(raw, 9 if W * H <= 1 << 20 else 4)) + ch(b'IEND', b'')

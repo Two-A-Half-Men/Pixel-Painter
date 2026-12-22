@@ -6,6 +6,15 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-22
+### Fixed
+- Textures that came from a file without transparency lost hidden or erased areas when the .blend was saved, which added an extra "Edited outside" layer on reopening
+- Appending a model to another .blend keeps its layers
+- Renaming textures, materials or objects no longer cuts layers or undo steps off
+- Duplicated textures keep all their layers, and painting on the copy never changes the original
+- Faded copies of Base showed normals slightly differently after reopening
+- Symmetry with an object scaled to zero
+
 ## [0.9.2] - 2026-12-22
 ### Added
 - The version number at the top of the Stamps tab too

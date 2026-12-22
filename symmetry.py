@@ -49,7 +49,7 @@ class Table:
 
 def match(A, ga, B, tb, gb, L, tol):
     """for every texel of the target the nearest spot on the source after mirroring. L: target object space -> source object space"""
-    n = len(tb['flat']); src = np.full(n, -1, np.int64); dist = np.full(n, np.inf); M = np.array(L); Q = tb['pos'] @ M[:3, :3].T + M[:3, 3]; NM = np.linalg.inv(M[:3, :3]); bvh, N, V, T, UV, good = ga['bvh'], ga['N'], ga['V'], ga['T'], ga['UV'], ga['ok']; ends = np.r_[tb['cut'], n]
+    n = len(tb['flat']); src = np.full(n, -1, np.int64); dist = np.full(n, np.inf); M = np.array(L); Q = tb['pos'] @ M[:3, :3].T + M[:3, 3]; NM = np.linalg.pinv(M[:3, :3]); bvh, N, V, T, UV, good = ga['bvh'], ga['N'], ga['V'], ga['T'], ga['UV'], ga['ok']; ends = np.r_[tb['cut'], n]
     for a, b in zip(ends[:-1], ends[1:]):
         nd = gb['N'][tb['tri'][a]] @ NM; nd /= max(np.linalg.norm(nd), 1e-12); todo = np.arange(a, b); fail = 0
         while len(todo):
@@ -77,7 +77,7 @@ def table(sa, a, sb, b, R):
     if ga[1]['bvh'] is not None and gb[1]['bvh'] is not None and len(texels(sb, b.name)['flat']):
         f = texels(sb, b.name)['flat']; src, d, k = raw(sa, a, sb, b); ok = src >= 0
         if a != b:                                                                              # another object only follows where it fits, and better than it fits itself
-            _, own, ko = raw(sb, b, sb, b); ok &= (d * k < max(a.dimensions) * .02) & (d * k < own * ko - 1e-5)
+            _, own, ko = raw(sb, b, sb, b); d = np.where(ok, d, 1e30); ok &= (d * k < max(a.dimensions) * .02) & (d * k < np.where(np.isfinite(own), own * ko, np.inf) - 1e-5)
         if ok.any(): out = Table(f[ok], src[ok], float(ok.mean()))
     while len(CACHE) > 60: CACHE.pop(next(iter(CACHE)))
     CACHE[key] = out; return out
@@ -89,7 +89,7 @@ def partners(c, ob, R, paintable, quick=False):
     if quick and was and time.perf_counter() - was[0] < 1: return [o for o in map(bpy.data.objects.get, was[1]) if o]
     lo, hi = box(ob, R); m = max(ob.dimensions) * .02; out = [ob]
     for o in c.visible_objects:
-        if o == ob or o.type != 'MESH' or o.display_type not in {'TEXTURED', 'SOLID'} or not paintable(o): continue
+        if o == ob or o.type != 'MESH' or not len(o.data.polygons) or abs(o.matrix_world.determinant()) < 1e-12 or o.display_type not in {'TEXTURED', 'SOLID'} or not paintable(o): continue
         a, b = box(o)
         if (a <= hi + m).all() and (b >= lo - m).all(): out.append(o)
         if len(out) > 24: break

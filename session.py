@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A painting session: the canvas, its layers, the model lookup and strokes. The modal operator only feeds it hits."""
-import bpy, base64, io, math, time, uuid, numpy as np
+import bpy, base64, io, math, re, time, uuid, numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from . import core
@@ -108,13 +108,35 @@ def footprint(h, size):
     """pixels under the cursor: x, y, width, height. size: brush size, or (width, height) of a stamp"""
     if isinstance(size, tuple): return h.x - size[0] // 2, h.y - size[1] // 2, *size
     o = (size - 1) // 2; return h.x - o, h.y - o, size, size
+def settle():
+    """textures may have been renamed: file every session under the name its texture has now"""
+    new = {n: i.name for n, s in POOL.items() if (i := s.img) is not None and i.name != n}
+    if not new: return
+    old = dict(POOL); POOL.clear()
+    for n, s in old.items():
+        if n not in new and n in new.values(): continue                                        # its texture is gone and another one took the name
+        s.img_name = new.get(n, n); POOL[s.img_name] = s
+    for g in LOG + REDO: g['names'] = [new.get(k, k) for k in g['names']]
+def pack_image(im, a):
+    """store the pixels in the .blend. A picture that came from a file without transparency (or without color) would lose it again, so that one is written by us"""
+    if im.depth < 32 and ((a[..., 3] < 255).any() or im.depth < 24 and (a[..., :1] != a[..., 1:3]).any()):
+        b = core.png(a, im.colorspace_settings.name == 'sRGB', True); im.pack(data=b, data_len=len(b)); im.buffers_free()              # not reload(): that would fetch the old file from disk again
+        if not np.array_equal(read(im), a): write(im, a)
+    else: im.pack()
+def ident(i): return getattr(i, 'session_uid', None) or i.as_pointer()
+def link_maps(img, names):
+    """real links to the other textures: they survive renaming, and come along when the model is appended to another file"""
+    r = img.pixel_painter.refs; L = [(n, i) for n in names if (i := bpy.data.images.get(n))]
+    if [(k.name, k.img) for k in r] == L: return
+    r.clear()
+    for n, i in L: k = r.add(); k.name = n; k.img = i
 class Hit:
     __slots__ = ('x', 'y', 'isl', 'tri', 'co', 'ob', 's')
     def __init__(s, x, y, isl=-1, tri=-1, co=None): s.x, s.y, s.isl, s.tri, s.co = x, y, isl, tri, co; s.ob = s.s = None
 
 class Session:
     def __init__(s, img, ob):
-        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.root = {}; s.neutral = {}; s.anew = []; s.holes = None; s.natural = None; s.stale = False; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
+        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.ids = {}; s.root = {}; s.neutral = {}; s.anew = []; s.holes = None; s.natural = None; s.stale = False; s.img_name = img.name; s.uid = ident(img); s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
         s.bvh = None; s.owner = None; s.grid_share = None; s.bleed = None; s.load_layers(img); s.out = read(img); s.buf = s.out.astype(np.float32) / 255
         s.load_maps()
         if ob: s.use(ob)
@@ -128,16 +150,21 @@ class Session:
         if m.any(): s.touch_all(); s.flush(True)
         s.remember()
     @property
-    def img(s): return bpy.data.images.get(s.img_name)
+    def img(s):
+        i = bpy.data.images.get(s.img_name)
+        return i if i is not None and ident(i) == s.uid else next((k for k in bpy.data.images if ident(k) == s.uid), None)
     @property
     def ob(s): return bpy.data.objects.get(s.ob_name)
     # ------------------------------------------------ layers
     def load_layers(s, img):
         p = img.pixel_painter; cur = read(img); s.data = {}; ok = len(p.layers) > 0
         for it in p.layers:
-            im = bpy.data.images.get(it.store)
+            im = it.ref or bpy.data.images.get(it.store); twin = next((q for q in POOL.values() if it.uid in q.data and q.img_name != img.name and (q.W, q.H) == (s.W, s.H)), None)
+            if im and it.ref != im: it.ref = im
+            if im and it.store != im.name: it.store = im.name
             if len(p.layers) == 1 and not it.store: s.data[it.uid] = cur.copy()
             elif im and tuple(im.size) == (s.W, s.H): s.data[it.uid] = read(im)
+            elif twin: s.data[it.uid] = twin.data[it.uid].copy()                                  # a duplicate of a texture that is open right now
             else: ok = False
         if not ok:
             for it in p.layers: s.drop_store(it)
@@ -153,8 +180,28 @@ class Session:
         d = s.mdata.setdefault(uid, {})
         if name not in d or (d[name].ndim == 2) != relief: H, W = s.mbase[name].shape[:2]; d[name] = np.zeros((H, W), np.int16) if relief else np.zeros((H, W, 6), np.uint8)
         return d[name]
+    def names(s):
+        """follow the other textures when somebody renamed them"""
+        new = {}
+        for n in s.mbase:
+            i = bpy.data.images.get(n); u = s.ids.get(n)
+            if i is not None and (u is None or ident(i) == u): s.ids[n] = ident(i); continue
+            j = next((k for k in bpy.data.images if u is not None and ident(k) == u), None)
+            if j is not None: new[n] = j.name
+            elif i is not None: s.ids[n] = ident(i)
+        if new: s.rename(new)
+    def rename(s, new):
+        f = lambda n: new.get(n, n); d = lambda q: {f(n): v for n, v in q.items()}; lay = lambda q: {u: d(v) for u, v in q.items()}
+        s.mbase, s.maps, s.root, s.neutral, s.nb, s.mapflush, s.ids, s.mdata = d(s.mbase), d(s.maps), d(s.root), d(s.neutral), d(s.nb), d(s.mapflush), d(s.ids), lay(s.mdata); s.dx = {f(n) for n in s.dx}; s.mapdirty = {f(n) for n in s.mapdirty}; s.anew = [f(n) for n in s.anew]
+        for st in (s.undo_stack, s.redo_stack):
+            for i, e in enumerate(st):
+                if e[0] == '#lay': st[i] = (e[0], *[(*k[:3], lay(k[3]), *[d(v) for v in k[4:]]) for k in e[1:3]], *e[3:])
+                elif e[0] != '#geo' and len(e) > 5 and e[4]: st[i] = (*e[:4], [(f(q[0]), *q[1:]) for q in e[4]], *e[5:])
+        if s.st:
+            for k in s.st['maps']: k['name'] = f(k['name'])
     def absorb(s, name=None):
         """take over changes that other tools made to these textures since we last wrote them"""
+        s.names()
         for n in ([name] if name else list(s.mbase)):
             i = bpy.data.images.get(n)
             if i is None: continue
@@ -178,7 +225,7 @@ class Session:
     def ground(s, n, k):
         """the original texture as far as the layers that own it are visible"""
         L = [i.opacity for i in s.img.pixel_painter.layers if i.uid in s.root[n] and i.visible and i.opacity > 0]
-        return s.mbase[n][k] if L and max(L) >= 1 else s.fade(n, max(L or [0.]))[k]
+        return s.mbase[n][k] if L and max(L) >= 1 else s.fade(n, 1 - float(np.prod([1 - o for o in L])) if L else 0.)[k]
     def fade(s, n, o):
         b = s.mbase[n].copy(); b[..., :3] = np.rint(b[..., :3] * np.float32(o) + np.array(s.neutral.get(n, s.FLAT if s.relief(n) else (0, 0, 0)), np.float32) * np.float32(1 - o)); return b
     def whole(s, n, u):
@@ -200,7 +247,7 @@ class Session:
                 else:
                     left -= len(ob.data.polygons)
                     if left < 0: continue
-                    q = Session.__new__(Session); q.W, q.H, q.img_name, q.owner = s.W, s.H, s.img_name, None; q.build(ob); own = q.owner
+                    q = Session.__new__(Session); q.W, q.H, q.img_name, q.uid, q.owner = s.W, s.H, s.img_name, s.uid, None; q.build(ob); own = q.owner
                 c = s.owners[ob.name] = (sig, own)
             if c[1] is not None: m = c[1] >= 0; s.seg[m] = c[1][m] + k; k += int(c[1].max()) + 1
         s.src = np.arange(s.H * s.W, dtype=np.int32); own = s.seg >= 0
@@ -225,9 +272,9 @@ class Session:
     def compose(s, n, q=None):
         """put a texture together from its layers inside a rectangle (in its own pixels)"""
         H, W = s.mbase[n].shape[:2]; q = q or (0, 0, W, H)
-        if s.relief(n):
-            if s.seg is None: s.segment()
-            a, b = 3 * max(1, round(W / s.W)), 3 * max(1, round(H / s.H)); k = np.s_[max(q[1] - b, 0):q[3] + b, max(q[0] - a, 0):q[2] + a]; new = core.tilt(s.ground(n, k), s.slopes(n, k), n in s.dx)      # neighbours and padding change too
+        if s.bumpy(n):
+            if s.relief(n) and s.seg is None: s.segment()
+            a, b = 3 * max(1, round(W / s.W)), 3 * max(1, round(H / s.H)); k = np.s_[max(q[1] - b, 0):q[3] + b, max(q[0] - a, 0):q[2] + a]; new = core.tilt(s.ground(n, k), s.slopes(n, k), n in s.dx) if s.relief(n) else s.ground(n, k)      # neighbours and padding change too
             if not np.array_equal(new, s.maps[n][k]): s.maps[n][k] = new; s.mapflush[n] = s.maps[n]
             return
         x0, y0, x1, y1 = q; k = np.s_[y0:y1, x0:x1]; o = s.mbase[n][k].astype(np.float32); any_ = np.zeros(o.shape[:2], bool); own = s.root[n]; base = o[..., :3].copy(); o[..., :3] = s.neutral.get(n, (0, 0, 0))
@@ -249,7 +296,7 @@ class Session:
         for n in {*A, *B} | {n for n, r in s.root.items() if a in r or b in r}:
             H, W = s.mbase[n].shape[:2]; r = s.root[n]; rest = tuple(u for u in r if u not in (a, b)); ka = oa if va else 0.
             if s.bumpy(n):
-                o = max(ka if a in r else 0., ob if b in r else 0.); s.root[n] = (*rest, a) if o > 0 else rest
+                o = 1 - (1 - (ka if a in r else 0.)) * (1 - (ob if b in r else 0.)); s.root[n] = (*rest, a) if o > 0 else rest
                 if 0 < o < 1: s.mbase[n] = s.fade(n, o)
                 if n not in A and n not in B: continue
                 z = np.zeros((H, W), np.int16); out[n] = np.rint(np.clip(A.get(n, z) * (oa if va else 0.) + B.get(n, z) * float(ob), -32000, 32000)).astype(np.int16); continue
@@ -259,7 +306,7 @@ class Session:
     def pack_maps(s):
         """the layered textures as bytes, stored with the image"""
         z = {}; L = [i.uid for i in s.img.pixel_painter.layers]
-        for n, a in s.mbase.items(): z['b|' + n] = a
+        for n, a in s.mbase.items(): z['b|' + n] = a; z['c|' + n] = s.maps[n]                     # c: the finished picture, to recognize a copy
         for k, u in enumerate(L):
             for n, a in s.mdata.get(u, {}).items():
                 if used(a): z['l|%d|%s' % (k, n)] = a
@@ -269,16 +316,41 @@ class Session:
             z['r|' + n] = np.array([L.index(u) for u in s.root[n] if u in L], np.int32)
             if n in s.neutral: z['u|' + n] = np.array(s.neutral[n], np.uint8)
         return pack(z)
+    def resolve(s, z):
+        """stored under old names? Find the textures that these are now: by link, else the one of this material that looks the same"""
+        from . import maps
+        img = s.img; link = {r.name: r.img.name for r in img.pixel_painter.refs if r.img}; lay = maps.layout(img, canvas_node); B = [k[2:] for k in z if k[:2] == 'b|']; to = {}
+        for n in B:
+            m = link.get(n, n)
+            if m in bpy.data.images and (m in lay or not lay): to[n] = m
+        for n in B:
+            if n in to: continue
+            H, W = z['b|' + n].shape[:2]
+            for m in lay:
+                i = bpy.data.images[m]
+                if m in to.values() or m in B and m in link.values() or tuple(i.size) != (W, H): continue
+                if np.array_equal(read(i), z.get('c|' + n, z['b|' + n])) or re.sub(r'\.\d{3}$', '', m) == re.sub(r'\.\d{3}$', '', n): to[n] = m; break
+            else:
+                m = link.get(n, n)
+                if m in bpy.data.images and m not in to.values(): to[n] = m
+        def key(k):
+            t, _, n = k.partition('|')
+            if t in 'bdnruc': return t + '|' + to.get(n, n)
+            if t == 'l': i, _, n = n.partition('|'); return 'l|%s|%s' % (i, to.get(n, n))
+            return k
+        return {key(k): v for k, v in z.items()}
     def load_maps(s):
         """read them back. Layers are found by their place in the list"""
-        s.mbase, s.mdata, s.maps, s.dx, s.anew, s.root, s.neutral = {}, {}, {}, set(), [], {}, {}; b = s.img.get('pixel_painter_maps')
+        s.mbase, s.mdata, s.maps, s.dx, s.anew, s.root, s.neutral = {}, {}, {}, set(), [], {}, {}; b = s.img.get('pixel_painter_maps'); L = [i.uid for i in s.img.pixel_painter.layers]
+        twin = next((q for q in POOL.values() if q.img_name != s.img_name and q.mbase and set(q.data) == set(L)), None)
+        if twin: b = twin.pack_maps()                                                           # a duplicate of a texture that is open right now
         if not b: return
         try:
             z = unpack(b); L = [i.uid for i in s.img.pixel_painter.layers]
-            for k in z.files:
-                q = k.split('|')
-                if q[0] == 'b' and bpy.data.images.get(k[2:]): s.mbase[k[2:]] = z[k]
-            for k in z.files:
+            z = s.resolve({k: z[k] for k in z.files})
+            for k in z:
+                if k[:2] == 'b|' and bpy.data.images.get(k[2:]): s.mbase[k[2:]] = z[k]
+            for k in z:
                 if k[0] == 'l':
                     _, i, n = k.split('|', 2)
                     if n in s.mbase and int(i) < len(L) and z[k].shape in ((*s.mbase[n].shape[:2], 6), s.mbase[n].shape[:2]): s.mdata.setdefault(L[int(i)], {})[n] = z[k]
@@ -288,7 +360,8 @@ class Session:
                 elif k[0] == 'u' and k[2:] in s.mbase: s.neutral[k[2:]] = tuple(int(v) for v in z[k])
             for n in s.mbase:
                 if n not in s.root: s.root[n] = (L[0],); s.anew += [n] if n not in s.anew else []                 # written before 0.7.2: the original belonged to no layer
-            if 's|seg' in z.files and z['s|seg'].shape == (s.H, s.W): s.seg = z['s|seg']; s.src = z['s|src'] + np.arange(s.H * s.W, dtype=np.int32)
+            if 's|seg' in z and z['s|seg'].shape == (s.H, s.W): s.seg = z['s|seg']; s.src = z['s|src'] + np.arange(s.H * s.W, dtype=np.int32)
+            if twin: s.anew = list(s.mbase)                                                     # Blender copies the last saved pixels, not the current ones
         except Exception as x: print('Pixel Painter: could not read the layered maps:', x); s.mbase, s.mdata, s.anew = {}, {}, []; return
         for n in s.mbase:
             s.maps[n] = s.mbase[n].copy()
@@ -296,12 +369,17 @@ class Session:
         s.mapflush = {}
         for n in s.mbase:
             if n not in s.anew: s.absorb(n)
+        link_maps(s.img, s.mbase)
     @staticmethod
     def new_item(p, name): it = p.layers.add(); it.uid = uuid.uuid4().hex[:10]; it.name = name; return it
     @staticmethod
     def drop_store(it):
-        im = bpy.data.images.get(it.store) if it.store else None
-        if im: bpy.data.images.remove(im)
+        im = it.ref or (bpy.data.images.get(it.store) if it.store else None)
+        if im and im.name.startswith('.pp_') and not Session.shared(im, it): bpy.data.images.remove(im)
+    @staticmethod
+    def shared(im, it):
+        """a duplicated texture still uses the same stored layer"""
+        return sum(k.ref == im or k.store == im.name for i in bpy.data.images for k in i.pixel_painter.layers) > 1
     KEEP = ('uid', 'name', 'store', 'visible', 'locked', 'opacity', 'mode')
     def remember(s):
         L = s.img.pixel_painter.layers
@@ -316,6 +394,7 @@ class Session:
             for m in s.meta:
                 it = p.layers.add()
                 for k, v in m.items(): setattr(it, k, v)
+                it.ref = bpy.data.images.get(it.store) if it.store else None
             p.active = min(s.meta_active, len(p.layers) - 1)
         finally: QUIET[0] = was
     def state(s): s.remember(); return [dict(m) for m in s.meta], s.meta_active, dict(s.data), {u: dict(d) for u, d in s.mdata.items()}, dict(s.root), dict(s.mbase)      # arrays are shared on purpose: undoing the strokes first brings them back
@@ -451,6 +530,7 @@ class Session:
         d = s.dirty; s.dirty = r if d is None else (min(d[0], r[0]), min(d[1], r[1]), max(d[2], r[2]), max(d[3], r[3]))
     def touch_all(s): s.stale = True; s.touch((0, 0, s.W, s.H))
     def flush_maps(s):
+        if s.mapflush: s.names()
         for n, a in s.mapflush.items():
             i = bpy.data.images.get(n)
             if i and tuple(i.size) == (a.shape[1], a.shape[0]): write(i, a); s.mapdirty.add(n)
@@ -480,7 +560,7 @@ class Session:
     # ------------------------------------------------ strokes
     def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True, paint=True, maps=()):
         """paint: change the color. maps: (image name, channels, times brush color?, value) of other textures to paint along. For a normal map: (image name, 'RELIEF', green points down?, (height to add, what sets it: SHAPE, LIGHT or BOTH, darkest, lightest))"""
-        s.restore(); it = s.item()
+        s.restore(); s.names(); it = s.item()
         if it.locked or not it.visible: return False
         s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, paint=paint, maps=[], ink=None)
         new, fresh = [], []
@@ -581,6 +661,7 @@ class Session:
             x0, y0, x1, y1 = t['r']; q = np.s_[y0:y1, x0:x1]; s.undo_stack.append((t['uid'], t['r'], t['before'][q].copy(), s.data[t['uid']][q].copy(), maps, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); s.touch(t['r']); note(s)
         s.flush(True)
     def _swap(s, a, b, k, n):
+        s.names()
         while a and (n is None or a[-1][-1] == n):
             if a[-1][0] == '#geo': return 'GEO'                                                 # a UV change: the operator swaps meshes, materials and session
             e = a.pop()
@@ -661,15 +742,16 @@ class Session:
         s.flush(True); p = im.pixel_painter; many = len(p.layers) > 1
         if many or any(i.opacity < 1 or not i.visible for i in p.layers):
             for it in p.layers:
-                st = bpy.data.images.get(it.store) if it.store else None
-                if st is None or tuple(st.size) != (s.W, s.H): st = bpy.data.images.new('.pp_' + it.uid, s.W, s.H, alpha=True); st.use_fake_user = True; it.store = st.name
-                write(st, s.data[it.uid]); st.pack()
+                st = it.ref or (bpy.data.images.get(it.store) if it.store else None)
+                if st is None or tuple(st.size) != (s.W, s.H) or s.shared(st, it): st = bpy.data.images.new('.pp_' + it.uid, s.W, s.H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st
+                write(st, s.data[it.uid]); pack_image(st, s.data[it.uid])
         else:
-            for it in p.layers: s.drop_store(it); it.store = ''
+            for it in p.layers: s.drop_store(it); it.store = ''; it.ref = None
         p.check = checksum(s.out)
-        if s.mbase and (s.changed or s.mapdirty): im['pixel_painter_maps'] = s.pack_maps()
+        s.names()
+        if s.mbase and (s.changed or s.mapdirty): im['pixel_painter_maps'] = s.pack_maps(); link_maps(im, s.mbase)
         for n in s.mapdirty:
             i = bpy.data.images.get(n)
-            if i: i.pack()
+            if i: pack_image(i, s.maps[n] if n in s.maps else read(i))
         s.mapdirty = set()
-        if s.changed: im.pack(); s.changed = False
+        if s.changed: pack_image(im, s.out); s.changed = False
