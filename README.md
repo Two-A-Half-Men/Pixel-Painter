@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.7.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.7.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.7.0.zip`](dist/pixel_painter-0.7.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixel_painter-0.7.1.zip`](dist/pixel_painter-0.7.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -83,6 +83,7 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 ### Colors
 - Main and second color on the left and right mouse buttons
 - 36-color starter palette and a grey palette
+- **Add** and **Remove** single colors; the highlighted swatch is the one Remove takes out. Painted pixels keep their color
 - Load palettes from `.hex`, `.gpl`, `.pal`, `.txt` and `.png`; save as `.hex`
 - Build a palette from the colors in your texture
 - Shade finds color families in the palette by itself and stops at their darkest and lightest color

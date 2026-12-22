@@ -29,6 +29,11 @@ def pal_array(p): return np.array([rgb8(c.color) for c in p.palette], np.uint8).
 def set_palette(p, arr):
     p.palette.clear()
     for c in arr: p.palette.add().color = [v / 255 for v in c[:3]]
+GONE = [None]                                                                                # last removed color and its place, so Add can put it back there
+def chosen(p):
+    """place of the main color in the palette, or -1. With doubles: the one that was clicked"""
+    L = [i for i, k in enumerate(p.palette) if rgb8(k.color) == rgb8(p.main)]; return p.swatch if p.swatch in L else L[0] if L else -1
+def remove_color(p, i): GONE[0] = (i, rgb8(p.palette[i].color)); p.palette.remove(i)
 def icon(c):
     k = '%02x%02x%02x' % tuple(rgb8(c))
     if k not in icons:
@@ -122,7 +127,7 @@ class PP_Scene(bpy.types.PropertyGroup):
     relief: EnumProperty(name='Height from', default='BOTH', items=[('BOTH', 'Shape and brightness', 'The whole stamp stands out, its light parts most'), ('SHAPE', 'Shape only', 'The whole stamp gets the same height'), ('LIGHT', 'Brightness only', 'Light parts stand out, the darkest parts stay level')])
     mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
-    ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color)
+    ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color); swatch: IntProperty(default=-1, options={'HIDDEN'})
     stamp_id: StringProperty(default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
     step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw())
 
@@ -408,24 +413,31 @@ class PP_OT_swatch(Base, bpy.types.Operator):
     def invoke(self, c, e):
         p = P(c)
         if not 0 <= self.i < len(p.palette): return {'CANCELLED'}
-        if e.ctrl: p.palette.remove(self.i)
+        if e.ctrl: remove_color(p, self.i)
         elif e.shift: p.second = p.palette[self.i].color
-        else: p.main = p.palette[self.i].color
-        return {'FINISHED'}
+        else: p.main = p.palette[self.i].color; p.swatch = self.i
+        redraw(); return {'FINISHED'}
 class PP_OT_palette(Base, bpy.types.Operator):
     """Change the palette"""
     bl_idname = 'pixel_painter.palette'; bl_label = 'Palette'; do: StringProperty()
     @classmethod
-    def description(cls, c, pr): return {'ADD': 'Add the main color', 'IMAGE': 'Take the most used colors from this texture', 'TRUCK': 'Teal, off-white, dark steel, rust, hazard yellow and red ramps', 'GREYS': 'Ten greys', 'CLEAR': 'Empty the palette'}.get(pr.do, '')
+    def description(cls, c, pr): return {'ADD': 'Add the main color', 'DEL': 'Remove the main color from the palette. What you painted with it stays. Ctrl+click on any color removes it too', 'IMAGE': 'Take the most used colors from this texture', 'TRUCK': 'Teal, off-white, dark steel, rust, hazard yellow and red ramps', 'GREYS': 'Ten greys', 'CLEAR': 'Empty the palette'}.get(pr.do, '')
     def execute(self, c):
         p = P(c)
-        if self.do == 'ADD': p.palette.add().color = p.main
+        if self.do == 'ADD':
+            p.palette.add().color = p.main; n = len(p.palette) - 1
+            if GONE[0] and GONE[0][1] == rgb8(p.main) and GONE[0][0] < n: p.palette.move(n, GONE[0][0]); n = GONE[0][0]
+            p.swatch = n; GONE[0] = None
+        elif self.do == 'DEL':
+            i = chosen(p)
+            if i < 0: self.report({'INFO'}, 'Click a color in the palette first'); return {'CANCELLED'}
+            remove_color(p, i)
         elif self.do == 'CLEAR': p.palette.clear()
         elif self.do == 'IMAGE':
             s = self.need(c)
             if s: set_palette(p, core.palette_from(s.out))
         else: set_palette(p, core.parse_palette(TRUCK if self.do == 'TRUCK' else GREYS))
-        return {'FINISHED'}
+        redraw(); return {'FINISHED'}
 class PP_OT_load(bpy.types.Operator, ImportHelper):
     """Load a palette: .hex, .gpl, .pal or .txt, or a PNG"""
     bl_idname = 'pixel_painter.load_palette'; bl_label = 'Load Palette'; filter_glob: StringProperty(default='*.hex;*.gpl;*.pal;*.txt;*.png', options={'HIDDEN'})
@@ -946,8 +958,10 @@ def ui_brush(self, c):
     r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'stay'); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
 def ui_color(self, c):
     l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
-    for i, k in enumerate(p.palette): g.operator('pixel_painter.swatch', text='', icon_value=icon(k.color), emboss=False).i = i
-    l.prop(p, 'ramp'); r = l.row(align=True); r.operator('pixel_painter.palette', text='Add', icon='ADD').do = 'ADD'; r.operator('pixel_painter.palette', text='From texture').do = 'IMAGE'
+    on = chosen(p)
+    for i, k in enumerate(p.palette): g.operator('pixel_painter.swatch', text='', icon_value=icon(k.color), emboss=i == on, depress=i == on).i = i
+    l.prop(p, 'ramp'); r = l.row(align=True); r.operator('pixel_painter.palette', text='Add', icon='ADD').do = 'ADD'; q = r.row(align=True); q.enabled = on >= 0; q.operator('pixel_painter.palette', text='Remove', icon='REMOVE').do = 'DEL'
+    l.operator('pixel_painter.palette', text='From texture').do = 'IMAGE'
     r = l.row(align=True); r.operator('pixel_painter.palette', text='Truck').do = 'TRUCK'; r.operator('pixel_painter.palette', text='Greys').do = 'GREYS'; r.operator('pixel_painter.palette', text='Clear').do = 'CLEAR'
     r = l.row(align=True); r.operator('pixel_painter.load_palette', text='Load'); r.operator('pixel_painter.save_palette', text='Save')
 def ui_layers(self, c):
