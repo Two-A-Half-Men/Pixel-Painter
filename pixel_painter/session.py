@@ -78,6 +78,10 @@ def canvas_node(mat):
     if a and a.type == 'TEX_IMAGE' and a.image: return a
     return next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image), None)
 
+def footprint(h, size):
+    """pixels under the cursor: x, y, width, height. size: brush size, or (width, height) of a stamp"""
+    if isinstance(size, tuple): return h.x - size[0] // 2, h.y - size[1] // 2, *size
+    o = (size - 1) // 2; return h.x - o, h.y - o, size, size
 class Hit:
     __slots__ = ('x', 'y', 'isl', 'tri', 'co', 'ob', 's')
     def __init__(s, x, y, isl=-1, tri=-1, co=None): s.x, s.y, s.isl, s.tri, s.co = x, y, isl, tri, co; s.ob = s.s = None
@@ -354,9 +358,9 @@ class Session:
         if h.tri < 0: return None
         U = s.UV[h.tri]; P = s.V[s.T[h.tri]]; A = np.stack([U[1] - U[0], U[2] - U[0]], 1)
         if abs(np.linalg.det(A)) < 1e-9: return None
-        o = (size - 1) // 2; x, y = h.x - o, h.y - o; off = s.N[h.tri] * np.ptp(s.V, axis=0).max() * 6e-4; out = []
+        x, y, w, hh = footprint(h, size); off = s.N[h.tri] * np.ptp(s.V, axis=0).max() * 6e-4; out = []
         base = np.floor(U.mean(0) / (s.W, s.H)) * (s.W, s.H)
-        for cx, cy in ((x, y), (x + size, y), (x + size, y + size), (x, y + size)): k = np.linalg.solve(A, np.array((cx, cy), float) + base - U[0]); out.append(tuple(P[0] + k[0] * (P[1] - P[0]) + k[1] * (P[2] - P[0]) + off))
+        for cx, cy in ((x, y), (x + w, y), (x + w, y + hh), (x, y + hh)): k = np.linalg.solve(A, np.array((cx, cy), float) + base - U[0]); out.append(tuple(P[0] + k[0] * (P[1] - P[0]) + k[1] * (P[2] - P[0]) + off))
         return out
     def box_lines(s):
         """the selection box drawn over the faces it covers"""

@@ -6,6 +6,18 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+### Added
+- Stamps tab with your own stamp library, available in every file
+- New Stamp: draw a stamp on a canvas in its own window with all paint tools
+- Save as Stamp in the Select tool: name and keep the selected pixels
+- Large preview when the mouse rests on a stamp's name
+- Edit, rename, delete and import stamps (PNG)
+- Outline of the whole stamp before you place it
+### Changed
+- The stamp dropdown in the Brush panel is now a list with pictures
+- Unwrapping again gives clean names such as `_unwrapped_2.png` instead of `.png.001`
+
 ## [0.3.1] - 2026-12-22
 Reliability update after a full code review and random stress testing.
 ### Added

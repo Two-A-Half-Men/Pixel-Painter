@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pixel Painter - paint pixel art textures directly on low-poly models."""
-import bpy, blf, os, time, traceback, numpy as np, gpu
+import bpy, blf, os, re, time, traceback, numpy as np, gpu
 from bpy.props import *
 from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, unwrap, session
+from . import core, unwrap, session, stamps
 from .session import Session, Hit, canvas_node
 
 TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
@@ -106,7 +106,7 @@ class PP_Layer(bpy.types.PropertyGroup):
     uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
     visible: BoolProperty(default=True, update=refresh, description='Show this layer'); opacity: FloatProperty(default=1, min=0, max=1, subtype='FACTOR', update=refresh)
     mode: EnumProperty(items=[('NORMAL', 'Normal', ''), ('MULTIPLY', 'Multiply', 'Good for shadows'), ('SCREEN', 'Screen', 'Good for glow'), ('ADD', 'Add', ''), ('OVERLAY', 'Overlay', '')], update=refresh)
-class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH')
+class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty()
 class PP_Scene(bpy.types.PropertyGroup):
     tool: EnumProperty(items=TOOLS); last: StringProperty(default='PENCIL')
     main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
@@ -116,7 +116,7 @@ class PP_Scene(bpy.types.PropertyGroup):
     mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
     ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color)
-    stamp: EnumProperty(name='Stamp', items=[('COPY', 'Copied pixels', 'What you copied with Ctrl+C'), ('BIOHAZARD', 'Biohazard', ''), ('BOLT', 'Bolt', ''), ('PLATE', 'Bolted plate', ''), ('VENT', 'Vent', ''), ('HAZARD', 'Hazard stripes', ''), ('ARROW', 'Arrow', '')], default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
+    stamp_id: StringProperty(default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
     step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw())
 
 # ---------------------------------------------------------------- finding the texel under the mouse
@@ -140,16 +140,6 @@ def see(c, region, rv, xy):
 def canvas_of(ob):
     n = canvas_node(ob.active_material) or next((k for m in ob.material_slots if (k := canvas_node(m.material))), None); return n, n.image if n else None
 def hit_2d(s, region, xy): u, v = region.view2d.region_to_view(*xy); x, y = int(np.floor(u * s.W)), int(np.floor(v * s.H)); return Hit(x, y)
-def stamp_pixels(p, s):
-    """RGBA block, row 0 = bottom"""
-    if p.stamp == 'COPY':
-        if session.CLIP[0] is None: return None
-        a = session.CLIP[0]
-    else:
-        m = core.stamp(p.stamp)[::-1] if p.stamp != 'BIOHAZARD' else core.stamp(p.stamp); a = np.zeros((*m.shape, 4), np.uint8); a[m == 1] = rgb8(p.main) + [255]; a[m == 2] = rgb8(p.second) + [255]
-    if p.flip: a = a[:, ::-1]
-    return np.rot90(a, p.rot)
-
 class PP_OT_stroke(bpy.types.Operator):
     """Paint with the chosen tool"""
     bl_idname = 'pixel_painter.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
@@ -278,7 +268,7 @@ class PP_OT_stroke(bpy.types.Operator):
                 if m0 and m1 and m0.isl == m1.isl: a = np.array((core.rect_pts if t == 'RECT' else core.ellipse_pts)(m0.x, m0.y, m1.x, m1.y, p.filled)).reshape(-1, 2); s.put(a[:, 0], a[:, 1], m1.isl)
         elif t == 'STAMP':
             if h is None: return
-            s.reset_stroke(); a = stamp_pixels(p, s)
+            s.reset_stroke(); a = stamps.turned(p)
             if a is None: return
             ys, xs = np.nonzero(a[..., 3]); s.put(xs + h.x - a.shape[1] // 2, ys + h.y - a.shape[0] // 2, h.isl, a[ys, xs])
     def modal(self, c, e):
@@ -437,7 +427,7 @@ class PP_OT_clip(Base, bpy.types.Operator):
         s = session.S
         if s is None or s.sel is None: self.report({'INFO'}, 'Drag a box with the Select tool first'); return {'CANCELLED'}
         x0, y0, x1, y1 = s.sel_box
-        if self.do in {'COPY', 'CUT'}: session.CLIP[0] = s.cur[y0:y1, x0:x1].copy(); P(c).stamp = 'COPY'; P(c).rot = 0; P(c).flip = False
+        if self.do in {'COPY', 'CUT'}: session.CLIP[0] = s.cur[y0:y1, x0:x1].copy(); P(c).stamp_id = 'COPY'; P(c).rot = 0; P(c).flip = False
         if self.do in {'CUT', 'CLEAR'}:
             if not s.begin([0, 0, 0, 0], True, keep_inside=False): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
             ys, xs = np.nonzero(s.sel); s.put(xs, ys)
@@ -624,12 +614,15 @@ def carry(ob, canvas, old, W, H, layers, active):
                 if k.type == 'NORMAL_MAP': bumps.add(n.image)
                 elif not k.type.startswith('BSDF'): todo += [l.to_node for o in k.outputs for l in o.links]
     new = {}
-    def fresh_name(n): b, x = os.path.splitext(n); x = x if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else ''; b = n if not x else b; return b + '_unwrapped' + x if not b.endswith('_unwrapped') else b + x
+    def fresh_name(n, pool):
+        n = re.sub(r'\.\d{3}$', '', n); b, x = os.path.splitext(n); b, x = (b, x) if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else (n, ''); b = re.sub(r'_unwrapped(_\d+)?$', '', b) + '_unwrapped'; k = b + x; i = 2
+        while k in pool: k = '%s_%d%s' % (b, i, x); i += 1
+        return k
     for im, ids in use.items():
         if im.source == 'TILED' or im.is_float or not im.size[0]: bad += 1; continue
         w2, h2 = max(1, round(W * im.size[0] / w)), max(1, round(H * im.size[1] / h))
         if max(w2, h2) > 8192: bad += 1; continue
-        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); new[im] = k
+        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); new[im] = k
     k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
     if len(layers) > 1 or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
         p = k.pixel_painter
@@ -639,7 +632,7 @@ def carry(ob, canvas, old, W, H, layers, active):
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
-            m.use_fake_user = True; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name)
+            m.use_fake_user = True; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name, bpy.data.materials)
             for n in c.node_tree.nodes:
                 if n.type == 'TEX_IMAGE' and n.image in new: n.image = new[n.image]
         ob.material_slots[i].material = mats[m]
@@ -718,6 +711,7 @@ def cursor(c, tool, xy):
         s = session.S; r = c.region; a = c.area
         if s is None or s.img is None or r is None or r.type != 'WINDOW': return
         p = P(c); m = (xy[0] - r.x, xy[1] - r.y); n = p.size if p.tool in {'PENCIL', 'ERASER', 'SHADE', 'LINE'} else 1; pts = None
+        if p.tool == 'STAMP': a_ = stamps.turned(p); n = (a_.shape[1], a_.shape[0]) if a_ is not None else 1
         if a.type == 'VIEW_3D':
             ob, M, o, d = see(c, r, c.region_data, m)
             if ob is None: return
@@ -735,7 +729,7 @@ def cursor(c, tool, xy):
                 for k in s.GEO: setattr(s, k, old[k])
             if q: pts = [v3.location_3d_to_region_2d(r, c.region_data, M @ session.Vector(k)) for k in q]
         elif a.spaces.active.image == s.img:
-            h = hit_2d(s, r, m); o = (n - 1) // 2; x, y = h.x - o, h.y - o; pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + n, y), (x + n, y + n), (x, y + n))]
+            h = hit_2d(s, r, m); x, y, nx, ny = session.footprint(h, n); pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + nx, y), (x + nx, y + ny), (x, y + ny))]
         if pts and all(k is not None for k in pts):
             pts = [(k[0] + r.x, k[1] + r.y) for k in pts]; gpu.state.blend_set('ALPHA'); outline(pts, (0, 0, 0, .8), 3.5); outline(pts, (1, 1, 1, 1), 1.5); gpu.state.blend_set('NONE')
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
@@ -777,7 +771,7 @@ def label(c, x, y):
     t = next(k[1] for k in TOOLS if k[0] == p.tool); w = []
     if p.tool in {'PENCIL', 'ERASER', 'LINE', 'SHADE', 'RECT', 'ELLIPSE'}: t += '  %d px' % p.size
     if s.sel is not None: w.append('painting inside the selection only (Ctrl+D to clear)')
-    if p.tool == 'STAMP' and p.stamp == 'COPY' and session.CLIP[0] is None: w.append('nothing copied yet')
+    if p.tool == 'STAMP' and stamps.pixels(p.stamp_id, p) is None: w.append('choose a stamp in the Stamps tab')
     L = s.img.pixel_painter.layers
     if len(L):
         it = s.item()
@@ -810,6 +804,7 @@ class Panel: bl_region_type = 'UI'; bl_category = 'Pixel Painter'
 def ui_main(self, c):
     l = self.layout; p = P(c); s = session.S; ob, node, img = active_canvas(c)
     if c.area.type == 'IMAGE_EDITOR' and c.space_data.image: img = c.space_data.image
+    if img and img.pixel_painter.stamp_on: stamps.ui_canvas(l, img); return
     r = l.row(); r.scale_y = 1.4; r.operator('pixel_painter.start', icon='BRUSH_DATA')
     if img: l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE')
     else: l.label(text='No color texture on this object', icon='INFO')
@@ -830,10 +825,11 @@ def ui_brush(self, c):
     if t in {'RECT', 'ELLIPSE'}: l.prop(p, 'filled')
     if t == 'FILL': l.prop(p, 'fill', text=''); l.prop(p, 'tol')
     if t == 'SHADE': l.label(text='Left: lighter   Right: darker'); l.label(text='Stops at the ends of a color family')
-    if t == 'STAMP': l.prop(p, 'stamp', text=''); r = l.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
+    if t == 'STAMP': l.popover('PP_PT_pick', text=stamps.label(p.stamp_id), icon_value=stamps.icon(p.stamp_id, p)); r = l.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
     if t == 'SELECT':
         r = l.row(align=True)
         for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixel_painter.clip', text=n).do = d
+        q = l.row(); q.scale_y = 1.2; q.enabled = bool(session.S and session.S.sel is not None); q.operator('pixel_painter.stamp_select', icon='IMAGE_DATA')
     r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
 def ui_color(self, c):
     l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
@@ -850,7 +846,7 @@ def ui_layers(self, c):
 UI = []
 for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
     for n, lab, fn in (('main', 'Pixel Painter', ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
-        UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn}))
+        UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn, **({'poll': classmethod(lambda cls, c: stamps.canvas_here(c) is None)} if n == 'uv' else {})}))
 
 # ---------------------------------------------------------------- keeping work safe
 @persistent
@@ -893,7 +889,7 @@ def keeper():
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def first(): default_palette()
 
-CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_start, PP_UL_layers] + UI
+CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():
@@ -904,6 +900,7 @@ def register():
     if not bpy.app.background:
         for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.register_tool(t, separator=True)
         DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_3d, (), 'WINDOW', 'POST_VIEW'))); DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_label, (), 'WINDOW', 'POST_PIXEL'))); DRAW.append((bpy.types.SpaceImageEditor, bpy.types.SpaceImageEditor.draw_handler_add(draw_2d, (), 'WINDOW', 'POST_PIXEL')))
+        for sp, f in ((bpy.types.SpaceView3D, stamps.draw_hover), (bpy.types.SpaceImageEditor, stamps.draw_canvas), (bpy.types.SpaceImageEditor, stamps.draw_hover)): DRAW.append((sp, sp.draw_handler_add(f, (), 'WINDOW', 'POST_PIXEL')))
     for h, f in HANDLERS: h.append(f)
     bpy.app.timers.register(keeper, first_interval=20, persistent=True); bpy.app.timers.register(first, first_interval=.1)
 def unregister():
@@ -915,7 +912,7 @@ def unregister():
     for h, f in HANDLERS:
         if f in h: h.remove(f)
     for sp, d in DRAW: sp.draw_handler_remove(d, 'WINDOW')
-    DRAW.clear()
+    DRAW.clear(); stamps.stop()
     if not bpy.app.background:
         for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.unregister_tool(t)
     del bpy.types.Image.pixel_painter; del bpy.types.Scene.pixel_painter

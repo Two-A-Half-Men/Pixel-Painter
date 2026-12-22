@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.3.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.4.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.3.1.zip`](dist/pixel_painter-0.3.1.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.4.0.zip`](dist/pixel_painter-0.4.0.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -42,9 +42,20 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 | Ellipse | O | Outline or filled |
 | Fill | G | Connected area, same color everywhere, or the whole piece |
 | Shade | H | Left button lighter, right button darker, within a color family |
-| Stamp | K | Biohazard, bolt, bolted plate, vent, hazard stripes, arrow, or copied pixels, also from another model's texture |
+| Stamp | K | Places one of your stamps, a built-in one (biohazard, bolt, bolted plate, vent, hazard stripes, arrow) or copied pixels |
 | Pick | I | Picks a color (Alt+click works in every tool) |
 | Select | M | Box selection; painting stays inside it |
+
+### Stamps
+- Their own **Stamps** tab in the sidebar of the 3D View and Image Editor
+- **New Stamp** opens a canvas in its own window, where every paint tool, layers, colors and undo work
+- **Save as Stamp** turns the pixels in a selection into a stamp: what you see, or only the active layer for see-through stamps
+- Rest the mouse on a stamp's name to see it large, in the tab and in the Brush panel's list
+- Edit, rename and delete your stamps; built-in ones open as a copy
+- Turn and flip before placing, with an outline of the exact area it will cover
+- Import PNG pictures (8-bit, up to 512 px)
+- Your stamps are plain PNG files in a personal folder, available in every .blend and kept when you update the add-on
+- Unfinished canvases are kept in the .blend when you save it
 
 ### Colors
 - Main and second color on the left and right mouse buttons
