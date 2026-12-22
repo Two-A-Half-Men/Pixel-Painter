@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A painting session: the canvas, its layers, the model lookup and strokes. The modal operator only feeds it hits."""
-import bpy, io, math, time, uuid, numpy as np
+import bpy, base64, io, math, time, uuid, numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 from . import core
@@ -59,6 +59,11 @@ def show(img):
                 for r in a.regions:
                     if r.type == 'WINDOW': r.tag_redraw()
 
+def pack(z):
+    """arrays as plain text for an image property. Raw bytes are not safe there: some Blender versions cut them off at the first zero"""
+    f = io.BytesIO(); np.savez_compressed(f, **z); return base64.b64encode(f.getvalue()).decode('ascii')
+def unpack(b):
+    b = b.encode('ascii') if isinstance(b, str) else bytes(b); return np.load(io.BytesIO(b if b[:2] == b'PK' else base64.b64decode(b)), allow_pickle=False)      # version 0.5.1 wrote raw bytes
 def used(a):
     """is anything painted in this map of a layer?"""
     return bool((a if a.ndim == 2 else a[..., 3:]).any())
@@ -218,13 +223,13 @@ class Session:
                 if used(a): z['l|%d|%s' % (k, n)] = a
         if s.seg is not None: z['s|seg'] = s.seg; z['s|src'] = s.src - np.arange(len(s.src), dtype=np.int32)
         for n in s.dx: z['d|' + n] = np.zeros(1)
-        f = io.BytesIO(); np.savez_compressed(f, **z); return f.getvalue()
+        return pack(z)
     def load_maps(s):
         """read them back. Layers are found by their place in the list"""
         s.mbase, s.mdata, s.maps, s.dx, s.anew = {}, {}, {}, set(), []; b = s.img.get('pixel_painter_maps')
         if not b: return
         try:
-            z = np.load(io.BytesIO(bytes(b)), allow_pickle=False); L = [i.uid for i in s.img.pixel_painter.layers]
+            z = unpack(b); L = [i.uid for i in s.img.pixel_painter.layers]
             for k in z.files:
                 q = k.split('|')
                 if q[0] == 'b' and bpy.data.images.get(k[2:]): s.mbase[k[2:]] = z[k]

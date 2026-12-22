@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.6.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.6.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.6.0.zip`](dist/pixel_painter-0.6.0.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.6.1.zip`](dist/pixel_painter-0.6.1.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 

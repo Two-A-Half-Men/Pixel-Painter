@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-22
+### Fixed
+- In Blender 5.3, layered roughness, metallic, emission and normals could be stored incompletely in the `.blend`, so after reopening the file they were no longer split into layers (0.5.1 and 0.6.0)
+
 ## [0.6.0] - 2026-12-22
 ### Added
 - Normal brush (J): works like Shade on the normal map. Left button raises, right button presses in, with a Strength slider

@@ -662,7 +662,7 @@ def carry(ob, canvas, old, W, H, layers, active, s):
                 if d is not None and d.ndim == 2:
                     if d.any(): u = (d.astype(np.int32) + 32768).astype(np.uint16); v = mv.move(np.dstack([u >> 8, u & 255, u * 0, u * 0]).astype(np.uint8), w2, h2, use[im], (128, 0, 0, 0)).astype(np.int32); z['l|%d|%s' % (j, m2.name)] = (v[..., 0] * 256 + v[..., 1] - 32768).astype(np.int16)
                 elif d is not None and d[..., 3:].any(): v, c = [mv.move(np.dstack([x, np.full(x.shape[:2], 255, np.uint8)]), w2, h2, use[im], (0, 0, 0, 0))[..., :3] for x in (d[..., :3], d[..., 3:])]; z['l|%d|%s' % (j, m2.name)] = np.dstack([v, c])
-        if z: import io; f = io.BytesIO(); np.savez_compressed(f, **z); k['pixel_painter_maps'] = f.getvalue()
+        if z: k['pixel_painter_maps'] = session.pack(z)
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:

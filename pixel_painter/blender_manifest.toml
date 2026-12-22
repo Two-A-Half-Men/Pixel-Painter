@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "pixel_painter"
-version = "0.6.0"
+version = "0.6.1"
 name = "Pixel Painter"
 tagline = "Paint pixel art textures directly on low-poly models"
 maintainer = "Zipper"
