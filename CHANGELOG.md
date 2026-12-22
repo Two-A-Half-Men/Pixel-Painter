@@ -6,6 +6,11 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-22
+### Changed
+- Roughness, metallic and emission are now part of the layer they are painted on. Hiding a layer hides its shine and glow, and layer opacity, order, merge, duplicate, delete and the eraser apply to them too
+- Pixel Unwrap keeps them split into layers
+
 ## [0.5.0] - 2026-12-22
 ### Added
 - Roughness, Metallic and Emission sliders under Opacity: paint material properties together with the color, or without it

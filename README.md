@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.5.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.5.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.5.0.zip`](dist/pixel_painter-0.5.0.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.5.1.zip`](dist/pixel_painter-0.5.1.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -76,6 +76,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 ### Layers
 - Add, delete, duplicate, reorder, merge down, hide, lock, rename
 - Opacity and blend modes: normal, multiply, screen, add, overlay
+- Roughness, metallic and emission belong to the layer they were painted on: hiding, fading, moving, merging, duplicating, deleting and erasing a layer applies to them too (blend modes only affect color)
 - Saved inside the `.blend`
 - Changes made to the texture in other tools are kept as a separate layer (textures up to 1024 x 1024)
 
@@ -109,7 +110,7 @@ On palette swatches: click sets the main color, Shift+click the second, Ctrl+cli
 ## Good to know
 
 - The PNG on disk only changes when you press Save PNG.
-- Roughness, metallic and emission are not split into layers; they show in Material Preview and Rendered, not in Flat View.
+- Roughness, metallic and emission show in Material Preview and Rendered, not in Flat View.
 - Pieces that share UV space change together. Pixel Unwrap gives each its own space.
 - Snapping UVs can shift paint by up to half a pixel.
 - A model without a color texture blocks the brush.

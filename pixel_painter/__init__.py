@@ -98,7 +98,7 @@ def refresh(self=None, c=None):
     s = session.S
     if session.QUIET[0]: return
     if s and s.img and s.st is None:
-        s.remember(); s.touch_all(); s.flush(True); redraw()
+        s.absorb(); s.remember(); s.touch_all(); s.flush(True); redraw()
 
 # ---------------------------------------------------------------- data
 class PP_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
@@ -464,7 +464,7 @@ class PP_OT_layer(Base, bpy.types.Operator):
     def execute(self, c):
         s = self.need(c)
         if s is None: return {'CANCELLED'}
-        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; before = s.state(); session.QUIET[0] = True
+        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; s.absorb(); before = s.state(); session.QUIET[0] = True
         try: r = self.change(s, q, L, i, d)
         finally: session.QUIET[0] = False
         if r is None: return {'CANCELLED'}
@@ -473,17 +473,17 @@ class PP_OT_layer(Base, bpy.types.Operator):
         if d in {'ADD', 'COPY'}:
             src = L[i]; n, v, o, m, uid = src.name, src.visible, src.opacity, src.mode, src.uid; it = s.new_item(q, 'Layer %d' % (len(L) + 1) if d == 'ADD' else n + ' copy')
             if d == 'COPY': it.visible, it.opacity, it.mode = v, o, m
-            s.data[it.uid] = s.data[uid].copy() if d == 'COPY' else np.zeros((s.H, s.W, 4), np.uint8); L.move(len(L) - 1, i + 1); q.active = i + 1
+            s.data[it.uid] = s.data[uid].copy() if d == 'COPY' else np.zeros((s.H, s.W, 4), np.uint8); s.mdata[it.uid] = {n: a.copy() for n, a in s.mdata.get(uid, {}).items()} if d == 'COPY' else {}; L.move(len(L) - 1, i + 1); q.active = i + 1
         elif d == 'DEL':
             if len(L) < 2: self.report({'INFO'}, 'The last layer stays'); return
-            s.data.pop(L[i].uid, None); s.drop_store(L[i]); L.remove(i); q.active = max(i - 1, 0)
+            s.data.pop(L[i].uid, None); s.mdata.pop(L[i].uid, None); s.drop_store(L[i]); L.remove(i); q.active = max(i - 1, 0)
         elif d == 'UP' and i < len(L) - 1: L.move(i, i + 1); q.active = i + 1
         elif d == 'DOWN' and i > 0: L.move(i, i - 1); q.active = i - 1
         elif d == 'MERGE' and i > 0:
             a, b = L[i - 1], L[i]
             if b.visible:                                                                      # bake both opacities so the picture does not change
-                s.data[a.uid] = core.composite([(s.data[a.uid], a.visible, a.opacity, 'NORMAL'), (s.data[b.uid], True, b.opacity, b.mode)], (0, 0, s.W, s.H)); a.opacity = 1.; a.visible = True
-            s.data.pop(b.uid); s.drop_store(b); L.remove(i); q.active = i - 1
+                s.data[a.uid] = core.composite([(s.data[a.uid], a.visible, a.opacity, 'NORMAL'), (s.data[b.uid], True, b.opacity, b.mode)], (0, 0, s.W, s.H)); s.merge_maps(a.uid, a.visible, a.opacity, b.uid, b.opacity); a.opacity = 1.; a.visible = True
+            s.data.pop(b.uid); s.mdata.pop(b.uid, None); s.drop_store(b); L.remove(i); q.active = i - 1
         else: return
         return True
 class PP_OT_setup(bpy.types.Operator):
@@ -612,13 +612,13 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         if self.corners: unwrap.snap(me, W, H)
         msg = '%d pieces on a %d x %d texture' % (n, W, H); new = img
         if keep:
-            layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active); show_image(img, new); msg += more
+            layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
         s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
-def carry(ob, canvas, old, W, H, layers, active):
+def carry(ob, canvas, old, W, H, layers, active, s):
     """copies of the object's materials and textures, rearranged to fit its new UVs"""
-    mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
+    uids = [i.uid for i in canvas.pixel_painter.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
     for i, m in enumerate(slots):
         for n in (m.node_tree.nodes if m and m.node_tree else ()):
             if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
@@ -645,11 +645,19 @@ def carry(ob, canvas, old, W, H, layers, active):
         if max(w2, h2) > 8192: bad += 1; continue
         a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixel_painter.painted = im.pixel_painter.painted; new[im] = k
     k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
-    if len(layers) > 1 or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
+    if len(layers) > 1 or s.mbase or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
         p = k.pixel_painter
         for q, d in layers:
             it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
-        p.active = active; p.check = session.checksum(session.read(k))
+        p.active = active; p.check = session.checksum(session.read(k)); z = {}
+        for n, a in s.mbase.items():
+            im = bpy.data.images.get(n)
+            if im not in new: continue
+            m2 = new[im]; w2, h2 = m2.size; z['b|' + m2.name] = mv.move(a, w2, h2, use[im], [int(v) for v in np.median(a.reshape(-1, 4), 0)])
+            for j, q in enumerate(uids):
+                d = s.mdata.get(q, {}).get(n)
+                if d is not None and d[..., 3:].any(): v, c = [mv.move(np.dstack([x, np.full(x.shape[:2], 255, np.uint8)]), w2, h2, use[im], (0, 0, 0, 0))[..., :3] for x in (d[..., :3], d[..., 3:])]; z['l|%d|%s' % (j, m2.name)] = np.dstack([v, c])
+        if z: import io; f = io.BytesIO(); np.savez_compressed(f, **z); k['pixel_painter_maps'] = f.getvalue()
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
@@ -919,7 +927,7 @@ def follow(again):
             if s.img: s.restore()
         sync(bpy.context, again)
         for s in session.POOL.values():
-            for n, a_ in s.maps.items():
+            for n, a_ in s.maps.items():                                                       # Blender's undo may have put older pixels back
                 i = bpy.data.images.get(n)
                 if i and tuple(i.size) == (a_.shape[1], a_.shape[0]) and not np.array_equal(session.read(i), a_): s.mapflush[n] = a_
             if s.img: s.restore(); s.remember(); k = s.unsaved; s.touch_all(); s.flush(True); s.unsaved = k
