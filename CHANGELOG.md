@@ -1,0 +1,77 @@
+# Changelog
+
+All notable changes to Pixel Painter are listed here, newest first. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+When you release an update: raise `version` in `pixel_painter/blender_manifest.toml`, add a section here, and put the new zip in `dist/`.
+
+## [Unreleased]
+
+## [0.3.1] - 2026-12-22
+Reliability update after a full code review and random stress testing.
+### Added
+- Layer changes (add, delete, duplicate, move, merge) can be undone
+- Copied pixels can be stamped onto another model's texture
+- Freehand strokes can start in empty space and run onto a model
+- The back of single-sided faces can be painted when backface culling is off
+### Fixed
+- Objects hidden by Local View could block the brush
+- Renaming a texture could lose layers that were not stored yet, and its undo history
+- After undoing a UV change, a few pixels could show padding color
+- Undo with other Blender tools could miss strokes if the add-on was enabled after opening the file
+- Changing a modifier's settings or a shape key left the brush using the old shape
+- Models with repeating UVs could not be painted outside the first tile
+- Releasing the other mouse button ended the stroke
+- Running Pixel Unwrap again from the Adjust Last Operation panel could bring back old layers
+- Hovering over a model no longer changes its texture filtering
+- Linked files, missing textures, broken UVs and empty meshes now give a message instead of an error
+### Changed
+- Saving layers into the file waits for a pause in painting, so large textures stutter less
+
+## [0.3.0] - 2026-12-22
+### Added
+- One click-and-drag stroke can run across several models (pencil, eraser, shade, line)
+- Brush outline shows on every paintable model, not only the selected one
+- Ctrl+Z undoes strokes while other Blender tools are active
+### Changed
+- All models share one undo history; a stroke across several models is one undo step
+- A model without a color texture now blocks the brush instead of painting what is behind it
+### Fixed
+- Strokes could not be undone after switching to another model
+- Blender's own undo could wipe or flatten the layers of models you were not painting
+
+## [0.2.1] - 2026-12-22
+### Changed
+- Shade finds color families in the palette by itself; the old "Shades per ramp" setting is now "Colors per row" and only affects the layout
+### Fixed
+- Shade could jump from the darkest color of one family to a light color of the next
+- Shading colors that are not in the palette no longer crushes them to black
+
+## [0.2.0] - 2026-12-22
+### Added
+- Snap UVs to Grid: every corner or whole pieces, with Edit Mode support
+- Pixel Unwrap: by flat areas or marked seams, can carry painting, layers and other maps to the new UVs
+- Readout of how many UV corners are on the grid
+- Pixel snapping option while moving UVs in the Image Editor
+### Fixed
+- Padding could overwrite pixels of another model on the same texture
+
+## [0.1.2] - 2026-12-22
+### Fixed
+- Strokes sometimes did not show in the viewport until something else changed
+
+## [0.1.1]
+### Added
+- Selection box drawn on the model, plus an on-screen label and warnings
+- Clicking another textured model switches to painting it
+### Changed
+- "Pixel perfect" is now "Thin corners", off by default, and never removes existing pixels
+- Clicking outside a selection clears it and paints
+### Fixed
+- Fast or curved strokes could skip pixels
+- A forgotten selection made painting seem to stop
+
+## [0.1.0]
+### Added
+- First version: pencil, eraser, line, rectangle, ellipse, fill, shade, stamp, pick and select tools in the 3D View and Image Editor
+- Layers with opacity and blend modes, palettes, mirror painting, patterns, pixel grid
+- Quick Setup, Flat View and Save PNG

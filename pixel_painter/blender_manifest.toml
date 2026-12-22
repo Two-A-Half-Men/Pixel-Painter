@@ -1,0 +1,13 @@
+schema_version = "1.0.0"
+id = "pixel_painter"
+version = "0.3.1"
+name = "Pixel Painter"
+tagline = "Paint pixel art textures directly on low-poly models"
+maintainer = "Zipper"
+type = "add-on"
+tags = ["Paint", "UV", "Material"]
+blender_version_min = "4.2.0"
+license = ["SPDX:GPL-3.0-or-later"]
+
+[permissions]
+files = "Load and save palettes and PNG textures"

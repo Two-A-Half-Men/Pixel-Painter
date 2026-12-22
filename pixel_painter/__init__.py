@@ -1,0 +1,923 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Pixel Painter - paint pixel art textures directly on low-poly models."""
+import bpy, blf, os, time, traceback, numpy as np, gpu
+from bpy.props import *
+from bpy.app.handlers import persistent
+from bpy_extras import view3d_utils as v3
+from bpy_extras.io_utils import ImportHelper, ExportHelper
+from gpu_extras.batch import batch_for_shader
+from . import core, unwrap, session
+from .session import Session, Hit, canvas_node
+
+TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
+TRUCK = '''0f2229 17343c 22505a 33717a 559097 8dbcb8  2c3038 4a5058 6f767d 969c9f b9bdbb d9dad3  10141b 1a212b 28323e 3a4855 52636f 7a8b93
+2a1512 4a2318 74361c a04f22 c87533 e09a52  2a2410 5a4a14 94781a c9a227 e8c94a f8e68a  2a0a10 4e0f16 7f1a1c b02a22 d9493a f58a6a'''
+GREYS = '000000 1c1c1c 383838 555555 717171 8d8d8d aaaaaa c6c6c6 e2e2e2 ffffff'
+TOOLS = [('PENCIL', 'Pencil', 'Draw pixels (B)', 'GREASEPENCIL', 0), ('ERASER', 'Eraser', 'Erase to transparent, showing the layer below (E)', 'X', 1), ('LINE', 'Line', 'Drag a straight line (L)', 'IPO_LINEAR', 2), ('RECT', 'Rectangle', 'Drag a rectangle (U)', 'MESH_PLANE', 3), ('ELLIPSE', 'Ellipse', 'Drag an ellipse (O)', 'MESH_CIRCLE', 4),
+         ('FILL', 'Fill', 'Fill an area (G)', 'IMAGE', 5), ('SHADE', 'Shade', 'Left button lighter, right button darker, along the palette ramp (H)', 'SHADING_RENDERED', 6), ('STAMP', 'Stamp', 'Place a stamp or what you copied (K)', 'IMAGE_DATA', 7), ('PICK', 'Pick', 'Pick a color (I, or Alt+click)', 'EYEDROPPER', 8), ('SELECT', 'Select', 'Drag a box; painting then stays inside it (M)', 'SELECT_SET', 9)]
+KEYS = dict(PENCIL='B', ERASER='E', LINE='L', RECT='U', ELLIPSE='O', FILL='G', SHADE='H', STAMP='K', PICK='I', SELECT='M')
+ERR = []                                                                                     # drawing errors, readable for debugging
+icons = None
+
+def P(c=None): return (c or bpy.context).scene.pixel_painter
+def rgb8(c): return [int(round(min(max(v, 0), 1) * 255)) for v in c[:3]]
+def redraw():
+    for w in bpy.context.window_manager.windows:
+        for a in w.screen.areas:
+            if a.type in {'VIEW_3D', 'IMAGE_EDITOR'}: a.tag_redraw()
+def pal_array(p): return np.array([rgb8(c.color) for c in p.palette], np.uint8).reshape(-1, 3)
+def set_palette(p, arr):
+    p.palette.clear()
+    for c in arr: p.palette.add().color = [v / 255 for v in c[:3]]
+def icon(c):
+    k = '%02x%02x%02x' % tuple(rgb8(c))
+    if k not in icons:
+        i = icons.new(k); i.icon_size = (16, 16); a = np.ones((16, 16, 4), np.float32); a[..., :3] = [v / 255 for v in rgb8(c)]; a[0] = a[-1] = a[:, 0] = a[:, -1] = (0, 0, 0, 1); i.icon_pixels_float = a.ravel()
+    return icons[k].icon_id
+
+# ---------------------------------------------------------------- session control
+def active_canvas(c):
+    ob = c.active_object
+    if ob is None or ob.type != 'MESH': return None, None, None
+    n = canvas_node(ob.active_material) or next((k for m in ob.material_slots if (k := canvas_node(m.material))), None); return ob, n, n.image if n else None
+
+def ensure(c, area=None, check=True):
+    """session for what the user is looking at. Returns (session, message)"""
+    area = area or c.area; ob, node, img = active_canvas(c)
+    if area and area.type == 'IMAGE_EDITOR':
+        im = area.spaces.active.image
+        if im is None: im = img
+        if im != img: ob = node = None
+        img = im
+    elif ob is None: return None, 'Select a mesh object first'
+    m = problem(img)
+    if m: return None, m
+    s = session.S = attach(img, ob, node, check); return s, ''
+
+def problem(img):
+    """why this image cannot be painted, or None"""
+    if img is None: return 'No color texture here yet: use Quick Setup'
+    if img.source == 'TILED': return 'UDIM textures are not supported yet'
+    if img.source not in {'FILE', 'GENERATED'}: return 'Movies, sequences and render results cannot be painted'
+    if img.library: return 'This texture is linked from another file'
+    if img.channels != 4: return 'Only RGBA textures are supported'
+    if img.is_float: return 'Only 8-bit textures are supported'
+    if not img.size[0] or not img.has_data and not len(img.pixels): return 'The texture could not be loaded'
+    if max(img.size) > 4096: return 'Texture is larger than 4096 px'
+
+def attach(img, ob, node=None, check=True):
+    """the session of a texture, looking at one of the objects that use it"""
+    if node and node.interpolation != 'Closest' and not node.id_data.library: node.interpolation = 'Closest'
+    s = session.POOL.get(img.name)
+    if s is None: s = renamed(img)
+    if s and ((s.W, s.H) != tuple(img.size) or s.st is None and not len(img.pixel_painter.layers) and not np.array_equal(session.read(img), s.out)): s = None       # another image took this name
+    if s is None:
+        s = session.POOL[img.name] = Session(img, ob); return s
+    if s.st is None:
+        s.restore()
+        if ob: s.use(ob, check)
+        if check and s.dirty is None and s.W * s.H <= 1 << 20 and not np.array_equal(session.read(img), s.out):
+            it = s.new_item(img.pixel_painter, 'Edited outside'); s.data[it.uid] = session.read(img); img.pixel_painter.active = len(img.pixel_painter.layers) - 1; s.remember(); s.touch_all(); s.flush(True)
+    return s
+
+def renamed(img):
+    """the session of a texture that got a new name"""
+    u = {i.uid for i in img.pixel_painter.layers}
+    for n, s in list(session.POOL.items()):
+        if u and u == set(s.data) and n not in bpy.data.images:
+            del session.POOL[n]; s.img_name = img.name; session.POOL[img.name] = s
+            for g in session.LOG + session.REDO: g['names'] = [img.name if k == n else k for k in g['names']]
+            return s
+def close(): session.S = None
+def forget(): PUSH[0] = 0.; session.S = None; session.POOL.clear(); session.LOG.clear(); session.REDO.clear()
+def store_all():
+    for s in list(session.POOL.values()):
+        if s.img and s.st is None and s.changed: s.store()
+
+def refresh(self=None, c=None):
+    s = session.S
+    if session.QUIET[0]: return
+    if s and s.img and s.st is None:
+        s.remember(); s.touch_all(); s.flush(True); redraw()
+
+# ---------------------------------------------------------------- data
+class PP_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
+class PP_Layer(bpy.types.PropertyGroup):
+    uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
+    visible: BoolProperty(default=True, update=refresh, description='Show this layer'); opacity: FloatProperty(default=1, min=0, max=1, subtype='FACTOR', update=refresh)
+    mode: EnumProperty(items=[('NORMAL', 'Normal', ''), ('MULTIPLY', 'Multiply', 'Good for shadows'), ('SCREEN', 'Screen', 'Good for glow'), ('ADD', 'Add', ''), ('OVERLAY', 'Overlay', '')], update=refresh)
+class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH')
+class PP_Scene(bpy.types.PropertyGroup):
+    tool: EnumProperty(items=TOOLS); last: StringProperty(default='PENCIL')
+    main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
+    size: IntProperty(name='Size', default=1, min=1, max=64); shape: EnumProperty(items=[('SQUARE', 'Square', ''), ('ROUND', 'Round', '')]); opacity: FloatProperty(name='Opacity', default=1, min=.01, max=1, subtype='FACTOR')
+    pattern: EnumProperty(name='Pattern', items=[('SOLID', 'Solid', ''), ('CHECKER', 'Checker 50%', ''), ('LIGHT', 'Dots 25%', ''), ('SPARSE', 'Dots 12%', ''), ('HEAVY', 'Dots 75%', ''), ('LINES', 'Lines', '')])
+    perfect: BoolProperty(name='Thin corners', default=False, description='For clean outlines: skips the corner pixel where a 1 px line turns. Leave off to paint every pixel you touch'); filled: BoolProperty(name='Filled', default=False); lock_alpha: BoolProperty(name='Lock transparency', description='Only repaint pixels that already have color'); inside: BoolProperty(name='Stay on this piece', default=True, description='Keep the brush from spilling onto unrelated pieces of the texture')
+    mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
+    fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
+    ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color)
+    stamp: EnumProperty(name='Stamp', items=[('COPY', 'Copied pixels', 'What you copied with Ctrl+C'), ('BIOHAZARD', 'Biohazard', ''), ('BOLT', 'Bolt', ''), ('PLATE', 'Bolted plate', ''), ('VENT', 'Vent', ''), ('HAZARD', 'Hazard stripes', ''), ('ARROW', 'Arrow', '')], default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
+    step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw())
+
+# ---------------------------------------------------------------- finding the texel under the mouse
+def hit_3d(s, region, rv, xy, M=None):
+    ob = s.ob
+    if ob is None or s.bvh is None: return None
+    I = M or ob.matrix_world.inverted_safe(); o = v3.region_2d_to_origin_3d(region, rv, xy); d = v3.region_2d_to_vector_3d(region, rv, xy); return s.ray(I @ o, I.to_3x3() @ d, culling())
+def culling():
+    sp = bpy.context.space_data; return bool(sp and sp.type == 'VIEW_3D' and sp.shading.type == 'SOLID' and sp.shading.show_backface_culling)
+def see(c, region, rv, xy):
+    """the mesh you actually see under the mouse. Wire and bounds displays are looked through"""
+    o = v3.region_2d_to_origin_3d(region, rv, xy); d = v3.region_2d_to_vector_3d(region, rv, xy); dg = c.evaluated_depsgraph_get(); space = c.space_data if c.space_data and c.space_data.type == 'VIEW_3D' else None
+    for _ in range(64):
+        ok, co, n, i, ob, M = c.scene.ray_cast(dg, o, d)
+        if not ok: return None, None, o, d
+        ob = ob.original
+        shown = space is None or ob.visible_in_viewport_get(space) or M != ob.matrix_world                 # local view hides objects that a ray still hits
+        if shown and ob.type == 'MESH' and ob.display_type in {'TEXTURED', 'SOLID'}: return ob, M.copy(), o, d
+        o = co + d * max(1e-4, co.length * 1e-6)
+    return None, None, o, d
+def canvas_of(ob):
+    n = canvas_node(ob.active_material) or next((k for m in ob.material_slots if (k := canvas_node(m.material))), None); return n, n.image if n else None
+def hit_2d(s, region, xy): u, v = region.view2d.region_to_view(*xy); x, y = int(np.floor(u * s.W)), int(np.floor(v * s.H)); return Hit(x, y)
+def stamp_pixels(p, s):
+    """RGBA block, row 0 = bottom"""
+    if p.stamp == 'COPY':
+        if session.CLIP[0] is None: return None
+        a = session.CLIP[0]
+    else:
+        m = core.stamp(p.stamp)[::-1] if p.stamp != 'BIOHAZARD' else core.stamp(p.stamp); a = np.zeros((*m.shape, 4), np.uint8); a[m == 1] = rgb8(p.main) + [255]; a[m == 2] = rgb8(p.second) + [255]
+    if p.flip: a = a[:, ::-1]
+    return np.rot90(a, p.rot)
+
+class PP_OT_stroke(bpy.types.Operator):
+    """Paint with the chosen tool"""
+    bl_idname = 'pixel_painter.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
+    second: BoolProperty(options={'SKIP_SAVE'}); pick: BoolProperty(options={'SKIP_SAVE'})
+    @classmethod
+    def poll(cls, c): return c.area and c.area.type in {'VIEW_3D', 'IMAGE_EDITOR'} and c.region and c.region.type == 'WINDOW'
+    def find(self, xy):
+        """pixel under the mouse. Freehand tools look at whatever object is there, the others stay on the first one"""
+        if self.two_d: h = hit_2d(self.s, self.region, xy); h.s = self.s; return h
+        if not self.multi:
+            h = hit_3d(self.s, self.region, self.rv, xy, self.inv)
+            if h: h.s, h.ob = self.s, self.ob
+            return h
+        ob, M, o, d = see(self.c, self.region, self.rv, xy); s = self.part(ob) if ob else None
+        if s is None: return None
+        s.use(ob, False); I = M.inverted_safe(); h = s.ray(I @ o, I.to_3x3() @ d, culling())
+        if h: h.s, h.ob = s, ob
+        return h
+    def part(self, ob):
+        """session for another object that the stroke runs onto; None if it cannot be painted"""
+        if ob.name in self.parts: return self.parts[ob.name]
+        n, img = canvas_of(ob); s = None
+        if problem(img) is None:
+            s = attach(img, ob, n)
+            if self.t != 'PICK' and s.st is None:
+                s.sel = None
+                if not s.begin(*self.how): s = None; self.report({'WARNING'}, 'The layer on %s is locked or hidden' % ob.name)
+        self.parts[ob.name] = s; return s
+    def sessions(self):
+        out = [self.s]
+        for s in self.parts.values():
+            if s is not None and s not in out: out.append(s)
+        return out
+    def paint(self, pts, *how):
+        """dab a run of hits, object by object"""
+        i = 0
+        while i < len(pts):
+            j = i
+            while j < len(pts) and pts[j].ob == pts[i].ob and pts[j].s is pts[i].s: j += 1
+            s = pts[i].s or self.s
+            if pts[i].ob is not None: s.use(pts[i].ob, False)
+            s.dab(pts[i:j], *how); i = j
+        if self.ob is not None: self.s.use(self.ob, False)
+    @staticmethod
+    def join(a, b):
+        if a.ob != b.ob: return [b]
+        q = (b.s).join(a, b)
+        for k in q: k.ob, k.s = b.ob, b.s
+        return q
+    def trace(self, a, b):
+        """samples between two mouse positions, so fast strokes and seams have no gaps"""
+        n = min(max(int(np.hypot(b[0] - a[0], b[1] - a[1])), 1), 600); return [self.find((a[0] + (b[0] - a[0]) * i / n, a[1] + (b[1] - a[1]) * i / n)) for i in range(1, n + 1)]
+    def under(self, c, xy):
+        """make the mesh under the mouse the active one. Returns why it cannot be painted, if so"""
+        ob = see(c, c.region, c.region_data, xy)[0]
+        if ob is None: return
+        m = problem(canvas_of(ob)[1])
+        if m: return '%s: %s' % (ob.name, m)
+        if ob == c.active_object: return
+        if c.view_layer.objects.get(ob.name) != ob: return '%s: part of a collection instance, paint the original' % ob.name
+        for k in c.selected_objects: k.select_set(False)
+        ob.select_set(True); c.view_layer.objects.active = ob
+    def invoke(self, c, e):
+        if c.area.type == 'VIEW_3D':
+            m = self.under(c, (e.mouse_region_x, e.mouse_region_y))
+            if m: self.report({'WARNING'}, m); return {'CANCELLED'}
+        s, msg = ensure(c)
+        if s is None: self.report({'WARNING'}, msg); return {'CANCELLED'}
+        p = P(c); t = 'PICK' if self.pick else p.tool; self.t = t; self.btn = e.type; self.c = c; self.s = s; self.p = p; self.region = c.region; self.two_d = c.area.type == 'IMAGE_EDITOR'; self.ob = None if self.two_d else s.ob; self.rv = c.region_data; self.inv = s.ob.matrix_world.inverted_safe() if s.ob else None; xy = (e.mouse_region_x, e.mouse_region_y); self.multi = False; self.parts = {self.ob.name: s} if self.ob else {}; h = self.find(xy); self.start = self.last = xy; self.h0 = self.prev = h
+        if t == 'SELECT':
+            if h is None: return {'CANCELLED'}
+            self.sel(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+        if h is None and not self.two_d and t not in {'LINE', 'PENCIL', 'ERASER', 'SHADE'}: return {'CANCELLED'}
+        if t == 'PICK':
+            self.multi = not self.two_d; self.do_pick(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+        if s.sel is not None and h and not (0 <= h.x < s.W and 0 <= h.y < s.H and s.sel[h.y, h.x]): s.sel = None; self.report({'INFO'}, 'Selection cleared')     # a click outside the box always paints
+        col = rgb8(p.second if self.second else p.main) + [255]
+        self.how = (col, t == 'ERASER', p.opacity, p.pattern if t != 'STAMP' else 'SOLID', p.lock_alpha, (-1 if self.second else 1) if t == 'SHADE' else 0, pal_array(p), p.inside)
+        if not s.begin(*self.how): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
+        self.mir = tuple(i for i, m in enumerate((p.mx, p.my, p.mz)) if m and not (self.two_d and i == 2))
+        if t == 'FILL':
+            if 0 <= h.x < s.W and 0 <= h.y < s.H:
+                s.fill(h, p.fill, p.tol)
+                for ax in self.mir:
+                    q = s.mirrored(h, ax)
+                    if q: s.fill(q, p.fill, p.tol)
+            return self.done(c)
+        self.multi = not self.two_d and s.sel is None and t in {'PENCIL', 'ERASER', 'SHADE', 'LINE'}                  # with a selection the stroke stays in it
+        self.apply(xy, h, True); s.flush(); c.area.tag_redraw(); self.timer = c.window_manager.event_timer_add(.03, window=c.window); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+    def do_pick(self, h):
+        s = h.s if h and h.s else self.s
+        if h and 0 <= h.x < s.W and 0 <= h.y < s.H and s.out[h.y, h.x, 3]: setattr(self.p, 'second' if self.second else 'main', s.out[h.y, h.x, :3] / 255)
+    def sel(self, h):
+        s = self.s; a, b = self.h0, h; x0, x1 = sorted((a.x, b.x)); y0, y1 = sorted((a.y, b.y)); x0, y0 = max(x0, 0), max(y0, 0); m = np.zeros((s.H, s.W), bool); m[y0:max(y1, 0) + 1, x0:max(x1, 0) + 1] = True; s.sel = m if m.any() else None; s.sel_box = (x0, y0, min(max(x1, 0) + 1, s.W), min(max(y1, 0) + 1, s.H))
+    def shape(self, h):
+        a = self.h0; p = self.p
+        if a is None or h is None or a.isl != h.isl: return []
+        return (core.rect_pts if self.t == 'RECT' else core.ellipse_pts)(a.x, a.y, h.x, h.y, p.filled)
+    def apply(self, xy, h, first=False):
+        s, p, t = self.s, self.p, self.t
+        if t in {'PENCIL', 'ERASER', 'SHADE'}:
+            pts = []; last = self.prev if not first else None
+            for q in ([h] if first else self.trace(self.last, xy)):
+                if q is None: last = None; continue
+                if last is not None and (q.x, q.y, q.isl, q.ob) == (last.x, last.y, last.isl, last.ob): continue
+                pts += self.join(last, q) if last else [q]; last = q
+            self.prev = last; self.paint(pts, p.size, p.shape, p.perfect and t == 'PENCIL' and p.opacity >= 1, self.mir)
+        elif t == 'LINE':
+            for k in self.sessions():
+                if k.st: k.reset_stroke()
+            if self.two_d: pts = [Hit(x, y) for x, y in core.line(self.h0.x, self.h0.y, h.x, h.y)]
+            else:
+                pts = []; last = self.h0
+                if last: pts.append(last)
+                for q in self.trace(self.start, xy):
+                    if q is None: last = None; continue
+                    pts += self.join(last, q) if last else [q]; last = q
+                if self.h0 and h and all(q.isl == h.isl and q.ob == h.ob for q in [self.h0] + pts) and h.ob == self.ob: pts = [Hit(x, y, h.isl, h.tri, h.co if i else self.h0.co) for i, (x, y) in enumerate(core.line(self.h0.x, self.h0.y, h.x, h.y))] if not self.mir else pts
+            for q in pts: q.ob, q.s = q.ob or self.ob, q.s or self.s
+            self.paint(pts, p.size, p.shape, False, self.mir)
+        elif t in {'RECT', 'ELLIPSE'}:
+            if h is None or self.h0 is None or h.isl != self.h0.isl: return
+            s.reset_stroke(); q = self.shape(h); o = core.brush(p.size if not p.filled else 1, p.shape); a = np.array(q).reshape(-1, 2); a = (a[:, None] + o[None]).reshape(-1, 2); s.put(a[:, 0], a[:, 1], h.isl)
+            for ax in self.mir:
+                m0, m1 = s.mirrored(self.h0, ax), s.mirrored(h, ax)
+                if m0 and m1 and m0.isl == m1.isl: a = np.array((core.rect_pts if t == 'RECT' else core.ellipse_pts)(m0.x, m0.y, m1.x, m1.y, p.filled)).reshape(-1, 2); s.put(a[:, 0], a[:, 1], m1.isl)
+        elif t == 'STAMP':
+            if h is None: return
+            s.reset_stroke(); a = stamp_pixels(p, s)
+            if a is None: return
+            ys, xs = np.nonzero(a[..., 3]); s.put(xs + h.x - a.shape[1] // 2, ys + h.y - a.shape[0] // 2, h.isl, a[ys, xs])
+    def modal(self, c, e):
+        try: return self.event(c, e)
+        except Exception:                                                                       # never leave a half finished stroke or a running timer behind
+            ERR.append(traceback.format_exc()); del ERR[:-5]
+            try: self.drop()
+            finally: self.untime(c)
+            self.report({'ERROR'}, 'The stroke was cancelled: ' + ERR[-1].strip().splitlines()[-1]); return {'CANCELLED'}
+    def event(self, c, e):
+        s = self.s
+        if session.S is not s or any(k.img is None for k in self.sessions()) or self.t not in {'PICK', 'SELECT'} and s.st is None: self.drop(); self.untime(c); return {'CANCELLED'}
+        if e.type == 'TIMER':
+            if any([k.dirty and (k.flush() or True) for k in self.sessions()]): redraw()
+            return {'RUNNING_MODAL'}
+        if e.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            xy = (e.mouse_x - self.region.x, e.mouse_y - self.region.y); h = self.find(xy)
+            if self.t == 'PICK': self.do_pick(h)
+            elif self.t == 'SELECT':
+                if h: self.sel(h)
+            else:
+                self.apply(xy, h)
+                for k in self.sessions(): k.flush()
+            self.last = xy; redraw(); return {'RUNNING_MODAL'}
+        if e.type == self.btn and e.value == 'RELEASE':
+            if self.t in {'PICK', 'SELECT'}:
+                if self.t == 'SELECT' and self.start == self.last: s.sel = None
+                redraw(); return {'FINISHED'}
+            return self.done(c)
+        if e.type == 'ESC' and e.value == 'PRESS':
+            self.drop()
+            self.untime(c); redraw(); return {'CANCELLED'}
+        return {'RUNNING_MODAL'}
+    def drop(self):
+        for k in self.sessions():
+            if k.st:
+                if k.img: k.reset_stroke()
+                k.st = None; k.flush(True)
+    timer = None
+    def untime(self, c):
+        if self.timer: c.window_manager.event_timer_remove(self.timer); self.timer = None
+    def done(self, c):
+        self.untime(c)
+        if session.end_all(self.sessions()): push(c)
+        redraw(); return {'FINISHED'}
+
+# ---------------------------------------------------------------- one undo history for every object
+PUSH = [0.]
+def mark(c):
+    """write down in the scene how far the history goes. Blender's undo turns this number back, and sync() follows it"""
+    p = P(c); p.step = session.LOG[-1]['n'] if session.LOG else 0
+def push(c):
+    """make the stroke a normal Blender undo step, so Ctrl+Z works with every tool"""
+    mark(c)
+    if PUSH[0] > .2 and bpy.data.is_dirty: return                                             # huge scene: do not slow down painting; Ctrl+Z in this tool still works
+    t = time.perf_counter()
+    try: bpy.ops.ed.undo_push(message='Pixel Painter stroke'); session.LOG[-1]['pushed'] = True
+    except RuntimeError: pass
+    PUSH[0] = time.perf_counter() - t
+def step(c, again=False):
+    """undo or redo the newest stroke, whatever object it is on"""
+    A, B = (session.REDO, session.LOG) if again else (session.LOG, session.REDO)
+    while A:
+        g = A.pop(); names = []
+        for n in g['names']:
+            s = session.POOL.get(n)
+            if s is None: continue
+            r = s.redo(g['n']) if again else s.undo(g['n'])
+            if r == 'GEO': n = geo_step(c, s, again); r = True
+            if r: names.append(n)
+        if names: B.append(dict(g, names=names)); return True
+    return False
+def sync(c, again):
+    """after Blender's own undo or redo: bring the strokes to the same point in time"""
+    n = P(c).step; L, R = session.LOG, session.REDO
+    if again:
+        while R and R[-1]['n'] <= n and R[-1]['pushed'] and step(c, True): pass
+    else:
+        while L and L[-1]['n'] > n and L[-1]['pushed'] and step(c): pass
+
+# ---------------------------------------------------------------- small operators
+class Base:
+    bl_options = {'INTERNAL'}
+    def need(self, c):
+        s, m = ensure(c)
+        if s is None: self.report({'WARNING'}, m)
+        return s
+class PP_OT_tool(Base, bpy.types.Operator):
+    """Switch tool"""
+    bl_idname = 'pixel_painter.set_tool'; bl_label = 'Pixel Painter Tool'; tool: StringProperty()
+    def execute(self, c): P(c).tool = self.tool; redraw(); return {'FINISHED'}
+class PP_OT_undo(Base, bpy.types.Operator):
+    """Undo or redo the last stroke"""
+    bl_idname = 'pixel_painter.undo'; bl_label = 'Undo Stroke'; again: BoolProperty()
+    def invoke(self, c, e):
+        if step(c, self.again): mark(c); redraw(); return {'FINISHED'}
+        return {'PASS_THROUGH'}                                                               # no strokes left: let Blender undo what came before
+    def execute(self, c):
+        if step(c, self.again): mark(c); redraw(); return {'FINISHED'}
+        self.report({'INFO'}, 'Nothing to redo' if self.again else 'No more strokes to undo'); return {'CANCELLED'}
+class PP_OT_size(Base, bpy.types.Operator):
+    """Change brush size"""
+    bl_idname = 'pixel_painter.size'; bl_label = 'Brush Size'; by: IntProperty()
+    def execute(self, c): p = P(c); p.size += self.by; redraw(); return {'FINISHED'}
+class PP_OT_swap(Base, bpy.types.Operator):
+    """Swap main and second color"""
+    bl_idname = 'pixel_painter.swap'; bl_label = 'Swap Colors'
+    def execute(self, c): p = P(c); a, b = p.main[:], p.second[:]; p.main, p.second = b, a; redraw(); return {'FINISHED'}
+class PP_OT_swatch(Base, bpy.types.Operator):
+    """Click: main color. Shift+click: second color. Ctrl+click: remove from the palette"""
+    bl_idname = 'pixel_painter.swatch'; bl_label = 'Palette Color'; i: IntProperty()
+    def invoke(self, c, e):
+        p = P(c)
+        if not 0 <= self.i < len(p.palette): return {'CANCELLED'}
+        if e.ctrl: p.palette.remove(self.i)
+        elif e.shift: p.second = p.palette[self.i].color
+        else: p.main = p.palette[self.i].color
+        return {'FINISHED'}
+class PP_OT_palette(Base, bpy.types.Operator):
+    """Change the palette"""
+    bl_idname = 'pixel_painter.palette'; bl_label = 'Palette'; do: StringProperty()
+    @classmethod
+    def description(cls, c, pr): return {'ADD': 'Add the main color', 'IMAGE': 'Take the most used colors from this texture', 'TRUCK': 'Teal, off-white, dark steel, rust, hazard yellow and red ramps', 'GREYS': 'Ten greys', 'CLEAR': 'Empty the palette'}.get(pr.do, '')
+    def execute(self, c):
+        p = P(c)
+        if self.do == 'ADD': p.palette.add().color = p.main
+        elif self.do == 'CLEAR': p.palette.clear()
+        elif self.do == 'IMAGE':
+            s = self.need(c)
+            if s: set_palette(p, core.palette_from(s.out))
+        else: set_palette(p, core.parse_palette(TRUCK if self.do == 'TRUCK' else GREYS))
+        return {'FINISHED'}
+class PP_OT_load(bpy.types.Operator, ImportHelper):
+    """Load a palette: .hex, .gpl, .pal or .txt, or a PNG"""
+    bl_idname = 'pixel_painter.load_palette'; bl_label = 'Load Palette'; filter_glob: StringProperty(default='*.hex;*.gpl;*.pal;*.txt;*.png', options={'HIDDEN'})
+    def execute(self, c):
+        try:
+            if self.filepath.lower().endswith('.png'): im = bpy.data.images.load(self.filepath); a = core.palette_from(session.read(im), 256); bpy.data.images.remove(im)
+            else:
+                with open(self.filepath, encoding='utf-8', errors='ignore') as f: a = core.parse_palette(f.read())
+        except (OSError, RuntimeError) as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
+        if not len(a): self.report({'WARNING'}, 'No colors found in that file'); return {'CANCELLED'}
+        set_palette(P(c), a[:256]); return {'FINISHED'}
+class PP_OT_save_pal(bpy.types.Operator, ExportHelper):
+    """Save the palette as .hex, which Aseprite and most pixel tools can open"""
+    bl_idname = 'pixel_painter.save_palette'; bl_label = 'Save Palette'; filename_ext = '.hex'
+    def execute(self, c):
+        try:
+            with open(self.filepath, 'w') as f: f.write('\n'.join('%02x%02x%02x' % tuple(q) for q in pal_array(P(c))) + '\n')
+        except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
+        return {'FINISHED'}
+class PP_OT_clip(Base, bpy.types.Operator):
+    """Copy, clear or deselect the selected pixels"""
+    bl_idname = 'pixel_painter.clip'; bl_label = 'Selection'; do: StringProperty()
+    def execute(self, c):
+        s = session.S
+        if s is None or s.sel is None: self.report({'INFO'}, 'Drag a box with the Select tool first'); return {'CANCELLED'}
+        x0, y0, x1, y1 = s.sel_box
+        if self.do in {'COPY', 'CUT'}: session.CLIP[0] = s.cur[y0:y1, x0:x1].copy(); P(c).stamp = 'COPY'; P(c).rot = 0; P(c).flip = False
+        if self.do in {'CUT', 'CLEAR'}:
+            if not s.begin([0, 0, 0, 0], True, keep_inside=False): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
+            ys, xs = np.nonzero(s.sel); s.put(xs, ys)
+            if session.end_all([s]): push(c)
+        if self.do in {'COPY', 'CUT'}: P(c).tool = 'STAMP'; s.sel = None
+        if self.do == 'NONE': s.sel = None
+        redraw(); return {'FINISHED'}
+class PP_OT_layer(Base, bpy.types.Operator):
+    """Change the layers"""
+    bl_idname = 'pixel_painter.layer'; bl_label = 'Layer'; do: StringProperty()
+    @classmethod
+    def description(cls, c, pr): return {'ADD': 'New empty layer above', 'DEL': 'Delete this layer', 'UP': 'Move up', 'DOWN': 'Move down', 'COPY': 'Duplicate this layer', 'MERGE': 'Merge into the layer below'}.get(pr.do, '')
+    def execute(self, c):
+        s = self.need(c)
+        if s is None: return {'CANCELLED'}
+        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; before = s.state(); session.QUIET[0] = True
+        try: r = self.change(s, q, L, i, d)
+        finally: session.QUIET[0] = False
+        if r is None: return {'CANCELLED'}
+        s.touch_all(); s.flush(True); s.log_layers(before); push(c); redraw(); return {'FINISHED'}
+    def change(self, s, q, L, i, d):
+        if d in {'ADD', 'COPY'}:
+            src = L[i]; n, v, o, m, uid = src.name, src.visible, src.opacity, src.mode, src.uid; it = s.new_item(q, 'Layer %d' % (len(L) + 1) if d == 'ADD' else n + ' copy')
+            if d == 'COPY': it.visible, it.opacity, it.mode = v, o, m
+            s.data[it.uid] = s.data[uid].copy() if d == 'COPY' else np.zeros((s.H, s.W, 4), np.uint8); L.move(len(L) - 1, i + 1); q.active = i + 1
+        elif d == 'DEL':
+            if len(L) < 2: self.report({'INFO'}, 'The last layer stays'); return
+            s.data.pop(L[i].uid, None); s.drop_store(L[i]); L.remove(i); q.active = max(i - 1, 0)
+        elif d == 'UP' and i < len(L) - 1: L.move(i, i + 1); q.active = i + 1
+        elif d == 'DOWN' and i > 0: L.move(i, i - 1); q.active = i - 1
+        elif d == 'MERGE' and i > 0:
+            a, b = L[i - 1], L[i]
+            if b.visible:                                                                      # bake both opacities so the picture does not change
+                s.data[a.uid] = core.composite([(s.data[a.uid], a.visible, a.opacity, 'NORMAL'), (s.data[b.uid], True, b.opacity, b.mode)], (0, 0, s.W, s.H)); a.opacity = 1.; a.visible = True
+            s.data.pop(b.uid); s.drop_store(b); L.remove(i); q.active = i - 1
+        else: return
+        return True
+class PP_OT_setup(bpy.types.Operator):
+    """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object"""
+    bl_idname = 'pixel_painter.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
+    density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); uvs: BoolProperty(name='Make new pixel-aligned UVs', default=True); angle: FloatProperty(name='Flat area angle', default=2, min=0, max=60, description='Faces within this many degrees share one piece'); size: EnumProperty(name='Texture size', items=[(str(k), str(k) + ' px', '') for k in (32, 64, 128, 256, 512, 1024)], default='128'); color: FloatVectorProperty(name='Base color', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.6, .61, .62))
+    @classmethod
+    def poll(cls, c): return c.active_object and c.active_object.type == 'MESH' and c.mode == 'OBJECT' and not c.active_object.data.library
+    def invoke(self, c, e):
+        me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; return c.window_manager.invoke_props_dialog(self, width=320)
+    def draw(self, c):
+        l = self.layout; l.use_property_split = True; l.prop(self, 'uvs')
+        if self.uvs: l.prop(self, 'density'); l.prop(self, 'angle')
+        else: l.prop(self, 'size')
+        l.prop(self, 'color'); b = l.box()
+        if self.uvs and c.active_object.data.uv_layers: b.label(text='This replaces the current UVs.', icon='ERROR')
+        b.label(text='A new material is added. The old texture is not changed.')
+    def execute(self, c):
+        ob = c.active_object; close()
+        if not len(ob.data.polygons): self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
+        if not self.uvs and not ob.data.uv_layers.active: self.report({'ERROR'}, 'This object has no UVs yet'); return {'CANCELLED'}
+        if self.uvs:
+            r = unwrap.pixel_unwrap(ob, self.density, self.angle)
+            if r is None: self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter'); return {'CANCELLED'}
+            W, H, n = r; msg = '%d pieces on a %d x %d texture' % (n, W, H)
+        else: W = H = int(self.size); msg = 'New %d px texture' % W
+        im = bpy.data.images.new('T_%s_BC' % ob.name, W, H, alpha=True); a = np.empty((H, W, 4), np.uint8); a[:] = rgb8(self.color) + [255]; session.write(im, a); im.pack(); session.POOL.pop(im.name, None)
+        m = bpy.data.materials.new('M_%s' % ob.name)
+        if m.node_tree is None: m.use_nodes = True
+        nt = m.node_tree; b = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); t = nt.nodes.new('ShaderNodeTexImage'); t.image = im; t.interpolation = 'Closest'; t.location = (-320, 300); nt.links.new(t.outputs[0], b.inputs['Base Color']); b.inputs['Roughness'].default_value = .8; nt.nodes.active = t
+        if len(ob.material_slots) == 0: ob.data.materials.append(m)
+        elif self.uvs: ob.data.materials.clear(); ob.data.materials.append(m)
+        else: ob.material_slots[ob.active_material_index].material = m
+        self.report({'INFO'}, msg); redraw(); return {'FINISHED'}
+# ---------------------------------------------------------------- UVs
+def geo_state(obs, img):
+    return dict(uv={o.name: unwrap.get_uv(o.data) for o in obs}, mats={o.name: [k.material.name if k.material else '' for k in o.material_slots] for o in obs}, img=img.name)
+def show_image(old, new):
+    for w in bpy.context.window_manager.windows:
+        for a in w.screen.areas:
+            if a.type == 'IMAGE_EDITOR' and a.spaces.active.image == old: a.spaces.active.image = new
+def geo_step(c, s, again):
+    """undo or redo a UV change. Its strokes live with the texture it belonged to. Returns the name of that texture"""
+    e = (s.redo_stack if again else s.undo_stack).pop(); d = e[2] if again else e[1]; was = s.img; obs = []
+    for n, a in d['uv'].items():
+        ob = bpy.data.objects.get(n)
+        if ob and ob.data.uv_layers.active and len(ob.data.loops) * 2 == len(a): unwrap.set_uv(ob.data, a); obs.append(ob)
+        for i, m in enumerate(d['mats'].get(n, []) if ob else []):
+            if i < len(ob.material_slots) and (m == '' or m in bpy.data.materials): ob.material_slots[i].material = bpy.data.materials.get(m)
+    new = bpy.data.images.get(d['img'])
+    if new is None: return s.img_name
+    if was and new != was: show_image(was, new)
+    q = attach(new, next((o for o in obs if canvas_of(o)[1] == new), None)); (q.undo_stack if again else q.redo_stack).append(e); k = q.unsaved; q.touch_all(); q.flush(True); q.unsaved = k
+    if session.S is s and q is not s: session.S = q
+    return q.img_name
+def log_geo(c, s, was, now): s.undo_stack.append(('#geo', was, now, None, session.number())); s.redo_stack.clear(); session.note(s); session.LOG[-1]['pushed'] = True; mark(c)       # the operator itself is a Blender undo step
+def fresh(c):
+    """session for the current UVs, with the padding around every piece brought up to date"""
+    s, m = ensure(c)
+    if s and s.bvh: s.touch_all(); k = s.unsaved; s.flush(True); s.unsaved = k
+    redraw(); return s
+class UVOp:
+    bl_options = {'REGISTER', 'UNDO'}
+    @classmethod
+    def poll(cls, c): return c.active_object and c.active_object.type == 'MESH' and c.mode in {'OBJECT', 'EDIT_MESH'} and not c.active_object.data.library and not (session.S and session.S.st)
+    def execute(self, c):
+        ed = c.mode == 'EDIT_MESH'
+        if ed: bpy.ops.object.mode_set(mode='OBJECT')
+        try: return self.run(c, ed)
+        finally:
+            if ed: bpy.ops.object.mode_set(mode='EDIT')
+class PP_OT_snap(UVOp, bpy.types.Operator):
+    """Line the UVs up with the texture's pixels, so painted pixels match the edges of the model. In Edit Mode only the selected faces move"""
+    bl_idname = 'pixel_painter.snap_uvs'; bl_label = 'Snap UVs to Grid'
+    how: EnumProperty(name='Snap', items=[('CORNER', 'Every corner', 'Each UV corner goes to the nearest pixel corner. Best for panels and boxes'), ('PIECE', 'Whole pieces', 'Each piece moves and fits as one block and keeps its shape. Best for round or bent parts')])
+    def run(self, c, ed):
+        todo = [o for o in {c.active_object, *c.selected_objects} if o.type == 'MESH' and o.data.uv_layers.active]; seen = set(); L = []
+        for o in todo:
+            img = next((k.image for m in o.material_slots if (k := canvas_node(m.material))), None)
+            if o == c.active_object: img = active_canvas(c)[2] or img
+            if img and img.size[0] and o.data not in seen: seen.add(o.data); L.append((o, *img.size))
+        if c.active_object not in [k[0] for k in L]: self.report({'ERROR'}, 'This object needs UVs and a texture first: use Pixel Unwrap'); return {'CANCELLED'}
+        s, m = ensure(c); img = s.img if s else active_canvas(c)[2]; was = geo_state([k[0] for k in L], img); a = b = stay = 0; tot = 0
+        for o, W, H in L:
+            only = None
+            if ed: only = np.empty(len(o.data.polygons), bool); o.data.polygons.foreach_get('select', only)
+            if only is not None and not only.any(): continue
+            n = len(o.data.loops); tot += n; a += unwrap.on_grid(o.data, W, H) * n; stay += unwrap.snap(o.data, W, H, self.how == 'PIECE', only); b += unwrap.on_grid(o.data, W, H) * n
+        if not tot: self.report({'WARNING'}, 'Select the faces to snap first'); return {'CANCELLED'}
+        s = fresh(c)
+        if s: log_geo(c, s, was, geo_state([k[0] for k in L], img))
+        self.report({'INFO'}, 'UV corners on the grid: %d%% before, %d%% now' % (a / tot * 100, b / tot * 100) + ('. %d stayed because their faces are too thin' % stay if stay else '')); return {'FINISHED'}
+class PP_OT_unwrap(UVOp, bpy.types.Operator):
+    """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
+    bl_idname = 'pixel_painter.unwrap'; bl_label = 'Pixel Unwrap'
+    how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts')])
+    density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); angle: FloatProperty(name='Flat area angle', default=15, min=0, max=60, description='Faces within this many degrees share one piece')
+    paint: EnumProperty(name='Painting', items=[('KEEP', 'Move it to the new UVs', 'Makes a new texture and material with your painting, layers and the other maps in their new places. The old ones stay in the file'), ('LEAVE', 'Leave the texture alone', 'Only the UVs change, so what is painted will not line up any more')])
+    corners: BoolProperty(name='Snap every corner too', default=False, description='Also round the corners inside each piece. Slightly bends slanted and round shapes')
+    def invoke(self, c, e):
+        ob, n, img = active_canvas(c)
+        if img is None or not ob.data.uv_layers.active:
+            if c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+            return bpy.ops.pixel_painter.setup('INVOKE_DEFAULT')
+        k = unwrap.density_of(ob, *img.size); self.density = round(k, 1) if k > .5 else 12; return c.window_manager.invoke_props_dialog(self, width=340)
+    def draw(self, c):
+        l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density')
+        if self.how == 'FLAT': l.prop(self, 'angle')
+        l.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
+        else: b.label(text='What is painted will not line up any more.', icon='ERROR')
+    def run(self, c, ed):
+        ob, node, img = active_canvas(c); me = ob.data
+        if img is None or not me.uv_layers.active: self.report({'ERROR'}, 'No texture here yet: use Quick Setup'); return {'CANCELLED'}
+        if self.how == 'SEAMS' and not any(e.use_seam for e in me.edges):
+            n = {}
+            for p in me.polygons:
+                for k in p.edge_keys: n[k] = n.get(k, 0) + 1
+            if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first (Edit Mode, select edges, Edge > Mark Seam)'); return {'CANCELLED'}
+        s, m = ensure(c)
+        if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
+        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h)
+        r = unwrap.seam_unwrap(ob, self.density, size=size) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None)
+        if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
+        W, H, n = r
+        if self.corners: unwrap.snap(me, W, H)
+        msg = '%d pieces on a %d x %d texture' % (n, W, H); new = img
+        if keep:
+            layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active); show_image(img, new); msg += more
+        s = fresh(c)
+        if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
+        self.report({'INFO'}, msg); return {'FINISHED'}
+def carry(ob, canvas, old, W, H, layers, active):
+    """copies of the object's materials and textures, rearranged to fit its new UVs"""
+    mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
+    for i, m in enumerate(slots):
+        for n in (m.node_tree.nodes if m and m.node_tree else ()):
+            if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
+            bad += n.type == 'GROUP' and any(k.type == 'TEX_IMAGE' for k in (n.node_tree.nodes if n.node_tree else ()))
+    bumps = set()
+    for m in slots:
+        for n in (m.node_tree.nodes if m and m.node_tree else ()):
+            if n.type != 'TEX_IMAGE': continue
+            todo = [l.to_node for o in n.outputs for l in o.links]; seen = set()
+            while todo:
+                k = todo.pop()
+                if k.name in seen: continue
+                seen.add(k.name)
+                if k.type == 'NORMAL_MAP': bumps.add(n.image)
+                elif not k.type.startswith('BSDF'): todo += [l.to_node for o in k.outputs for l in o.links]
+    new = {}
+    def fresh_name(n): b, x = os.path.splitext(n); x = x if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else ''; b = n if not x else b; return b + '_unwrapped' + x if not b.endswith('_unwrapped') else b + x
+    for im, ids in use.items():
+        if im.source == 'TILED' or im.is_float or not im.size[0]: bad += 1; continue
+        w2, h2 = max(1, round(W * im.size[0] / w)), max(1, round(H * im.size[1] / h))
+        if max(w2, h2) > 8192: bad += 1; continue
+        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); new[im] = k
+    k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
+    if len(layers) > 1 or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
+        p = k.pixel_painter
+        for q, d in layers:
+            it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
+        p.active = active; p.check = session.checksum(session.read(k))
+    for i, m in enumerate(slots):
+        if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
+        if m not in mats:
+            m.use_fake_user = True; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name)
+            for n in c.node_tree.nodes:
+                if n.type == 'TEX_IMAGE' and n.image in new: n.image = new[n.image]
+        ob.material_slots[i].material = mats[m]
+    return k, '. %d textures moved along' % len(new) + ('. %d could not be moved' % bad if bad else '')
+
+class PP_OT_save(bpy.types.Operator, ExportHelper):
+    """Write the finished texture to a PNG. Shift+click to choose a different file"""
+    bl_idname = 'pixel_painter.save_png'; bl_label = 'Save PNG'; filename_ext = '.png'; filter_glob: StringProperty(default='*.png', options={'HIDDEN'})
+    def invoke(self, c, e):
+        s, m = ensure(c)
+        if s is None: self.report({'WARNING'}, m); return {'CANCELLED'}
+        k = s.img.pixel_painter.export_path
+        if k and not e.shift: self.filepath = bpy.path.abspath(k); return self.execute(c)
+        self.filepath = bpy.path.clean_name(os.path.splitext(s.img.name)[0]) + '.png'; return ExportHelper.invoke(self, c, e)
+    def execute(self, c):
+        s = session.S
+        if s is None: return {'CANCELLED'}
+        s.flush(True)
+        try: write_png(self.filepath, s.out)
+        except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
+        s.img.pixel_painter.export_path = self.filepath; s.unsaved = False; self.report({'INFO'}, 'Saved ' + os.path.basename(self.filepath)); return {'FINISHED'}
+def write_png(path, a):
+    """exact pixels, no color conversion"""
+    import zlib, struct
+    ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff); opaque = bool((a[..., 3] == 255).all()); q = a[::-1, :, :3 if opaque else 4]; H, W = q.shape[:2]; raw = np.concatenate([np.zeros((H, 1), np.uint8), q.reshape(H, -1)], 1).tobytes()
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f: f.write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2 if opaque else 6, 0, 0, 0)) + ch(b'sRGB', b'\0') + ch(b'IDAT', zlib.compress(raw, 9)) + ch(b'IEND', b''))
+    try: os.replace(tmp, path)
+    except OSError:
+        os.remove(tmp); raise
+class PP_OT_flat(Base, bpy.types.Operator):
+    """Show the texture without lighting, so colors look exactly as painted. Click again to go back"""
+    bl_idname = 'pixel_painter.flat_view'; bl_label = 'Flat View'
+    def execute(self, c):
+        for a in c.screen.areas:
+            if a.type == 'VIEW_3D':
+                h = a.spaces.active.shading
+                if h.type == 'SOLID' and h.light == 'FLAT' and h.color_type == 'TEXTURE': h.light = 'STUDIO'; h.color_type = 'MATERIAL'; h.type = 'MATERIAL'
+                else: h.type = 'SOLID'; h.light = 'FLAT'; h.color_type = 'TEXTURE'
+        ob, n, im = active_canvas(c)
+        if n: n.id_data.nodes.active = n
+        return {'FINISHED'}
+class PP_OT_start(bpy.types.Operator):
+    """Turn on the Pixel Painter tool"""
+    bl_idname = 'pixel_painter.start'; bl_label = 'Start Painting'
+    def execute(self, c):
+        two = c.area.type == 'IMAGE_EDITOR'
+        if not two and c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
+        s, m = ensure(c)
+        if s is None: self.report({'WARNING'}, m); return {'CANCELLED'}
+        if two and c.space_data.image is None: c.space_data.image = s.img
+        bpy.ops.wm.tool_set_by_id(name=TOOL_2D if two else TOOL_3D); redraw(); return {'FINISHED'}
+
+# ---------------------------------------------------------------- toolbar tools
+def kmi(op, key, props=(), **mod): return (op, dict(type=key, value='PRESS', **mod), {'properties': list(props)} if props else None)
+KEYMAP = tuple([kmi('pixel_painter.stroke', 'LEFTMOUSE', [('pick', True)], alt=True), kmi('pixel_painter.stroke', 'LEFTMOUSE'), kmi('pixel_painter.stroke', 'RIGHTMOUSE', [('second', True)]), kmi('pixel_painter.swap', 'X'), kmi('pixel_painter.size', 'LEFT_BRACKET', [('by', -1)]), kmi('pixel_painter.size', 'RIGHT_BRACKET', [('by', 1)]),
+    kmi('pixel_painter.undo', 'Z', [('again', False)], ctrl=True), kmi('pixel_painter.undo', 'Z', [('again', True)], ctrl=True, shift=True), kmi('pixel_painter.undo', 'Y', [('again', True)], ctrl=True), kmi('pixel_painter.clip', 'C', [('do', 'COPY')], ctrl=True), kmi('pixel_painter.clip', 'X', [('do', 'CUT')], ctrl=True), kmi('pixel_painter.clip', 'D', [('do', 'NONE')], ctrl=True), kmi('pixel_painter.clip', 'DEL', [('do', 'CLEAR')])]
+    + [kmi('pixel_painter.set_tool', k, [('tool', t)]) for t, k in KEYS.items()])
+def outline(pts, col, w=1.5):
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'); sh.uniform_float('viewportSize', gpu.state.viewport_get()[2:]); sh.uniform_float('lineWidth', w); sh.uniform_float('color', col); L = []
+    for a, b in zip(pts, pts[1:] + pts[:1]): L += [(*a[:2], 0.), (*b[:2], 0.)]
+    batch_for_shader(sh, 'LINES', {'pos': L}).draw(sh)
+WAKE = []
+def wake():
+    """get an object ready while the mouse is over it, so its outline shows and the first stroke starts at once"""
+    try:
+        ob = bpy.data.objects.get(WAKE[0]) if WAKE else None; WAKE.clear()
+        if ob and bpy.context.mode == 'OBJECT' and not any(s.st for s in session.POOL.values()):
+            n, img = canvas_of(ob); s = session.POOL.get(img.name); was = s.ob if s else None; s = attach(img, ob)
+            if was and s is session.S: s.use(was, False)
+            redraw()
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+def cursor(c, tool, xy):
+    """outline of the pixels under the mouse"""
+    try:
+        s = session.S; r = c.region; a = c.area
+        if s is None or s.img is None or r is None or r.type != 'WINDOW': return
+        p = P(c); m = (xy[0] - r.x, xy[1] - r.y); n = p.size if p.tool in {'PENCIL', 'ERASER', 'SHADE', 'LINE'} else 1; pts = None
+        if a.type == 'VIEW_3D':
+            ob, M, o, d = see(c, r, c.region_data, m)
+            if ob is None: return
+            node, img = canvas_of(ob); s = session.POOL.get(img.name) if img else None; g = s and s.geos.get(ob.name)
+            if g is None:
+                if img and problem(img) is None and max(img.size) <= 1024: WAKE[:] = [ob.name]; bpy.app.timers.is_registered(wake) or bpy.app.timers.register(wake, first_interval=.05)
+                return
+            v = g[1]
+            if v['bvh'] is None: return
+            old = {k: getattr(s, k) for k in s.GEO}
+            try:
+                for k in s.GEO: setattr(s, k, v[k])
+                I = M.inverted_safe(); h = s.ray(I @ o, I.to_3x3() @ d, culling()); q = s.quad(h, n) if h else None
+            finally:
+                for k in s.GEO: setattr(s, k, old[k])
+            if q: pts = [v3.location_3d_to_region_2d(r, c.region_data, M @ session.Vector(k)) for k in q]
+        elif a.spaces.active.image == s.img:
+            h = hit_2d(s, r, m); o = (n - 1) // 2; x, y = h.x - o, h.y - o; pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + n, y), (x + n, y + n), (x, y + n))]
+        if pts and all(k is not None for k in pts):
+            pts = [(k[0] + r.x, k[1] + r.y) for k in pts]; gpu.state.blend_set('ALPHA'); outline(pts, (0, 0, 0, .8), 3.5); outline(pts, (1, 1, 1, 1), 1.5); gpu.state.blend_set('NONE')
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+class PP_T_3d(bpy.types.WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'; bl_context_mode = 'OBJECT'; bl_idname = TOOL_3D; bl_label = 'Pixel Painter'; bl_description = 'Paint pixel art on the model.\nLeft: main color, right: second color, Alt: pick'; bl_icon = 'ops.gpencil.draw'; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
+    @staticmethod
+    def draw_cursor(c, tool, xy): cursor(c, tool, xy)
+    @staticmethod
+    def draw_settings(c, l, tool): header(c, l)
+class PP_T_2d(bpy.types.WorkSpaceTool):
+    bl_space_type = 'IMAGE_EDITOR'; bl_context_mode = 'PAINT'; bl_idname = TOOL_2D; bl_label = 'Pixel Painter'; bl_description = PP_T_3d.bl_description; bl_icon = PP_T_3d.bl_icon; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
+    @staticmethod
+    def draw_cursor(c, tool, xy): cursor(c, tool, xy)
+    @staticmethod
+    def draw_settings(c, l, tool): header(c, l)
+class PP_T_2dv(PP_T_2d): bl_context_mode = 'VIEW'
+def tool_on(c, area=None):
+    try: return c.workspace.tools.from_space_view3d_mode('OBJECT', create=False).idname == TOOL_3D
+    except AttributeError: return False
+GRID = [None, None]
+def draw_3d():
+    try:
+        c = bpy.context; s = session.S
+        if s is None or s.bvh is None or s.ob is None or s.ob != c.active_object or not tool_on(c): return
+        if s.sel is not None:
+            g = s.box_lines(); gpu.matrix.push(); gpu.matrix.multiply_matrix(s.ob.matrix_world); gpu.state.depth_test_set('LESS_EQUAL')
+            for col, w in (((0, 0, 0, 1), 5), ((1, .8, .2, 1), 2.5)):
+                sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'); sh.uniform_float('viewportSize', gpu.state.viewport_get()[2:]); sh.uniform_float('lineWidth', w); sh.uniform_float('color', col)
+                if g: batch_for_shader(sh, 'LINES', {'pos': g}).draw(sh)
+            gpu.state.depth_test_set('NONE'); gpu.matrix.pop()
+        if not P(c).grid: return
+        g = s.grid_lines(); sh = gpu.shader.from_builtin('UNIFORM_COLOR')
+        if GRID[0] is not g: GRID[0] = g; GRID[1] = batch_for_shader(sh, 'LINES', {'pos': g})
+        gpu.matrix.push(); gpu.matrix.multiply_matrix(s.ob.matrix_world); gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('LESS_EQUAL'); sh.bind(); sh.uniform_float('color', (0, 0, 0, .28)); GRID[1].draw(sh); gpu.state.depth_test_set('NONE'); gpu.state.blend_set('NONE'); gpu.matrix.pop()
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+def label(c, x, y):
+    s = session.S; p = P(c)
+    if s is None or s.img is None: return
+    t = next(k[1] for k in TOOLS if k[0] == p.tool); w = []
+    if p.tool in {'PENCIL', 'ERASER', 'LINE', 'SHADE', 'RECT', 'ELLIPSE'}: t += '  %d px' % p.size
+    if s.sel is not None: w.append('painting inside the selection only (Ctrl+D to clear)')
+    if p.tool == 'STAMP' and p.stamp == 'COPY' and session.CLIP[0] is None: w.append('nothing copied yet')
+    L = s.img.pixel_painter.layers
+    if len(L):
+        it = s.item()
+        if it.locked: w.append('layer is locked')
+        if not it.visible: w.append('layer is hidden')
+    if p.lock_alpha: w.append('transparency locked')
+    f = 0; k = c.preferences.system.ui_scale; blf.size(f, 13 * k); blf.enable(f, blf.SHADOW); blf.shadow(f, 5, 0, 0, 0, 1)
+    blf.color(f, 1, 1, 1, .9); blf.position(f, x, y, 0); blf.draw(f, 'Pixel Painter: ' + t)
+    if w: blf.color(f, 1, .8, .2, 1); blf.position(f, x, y + 18 * k, 0); blf.draw(f, '; '.join(w).capitalize())
+    blf.disable(f, blf.SHADOW)
+def draw_label():
+    try:
+        c = bpy.context
+        if tool_on(c) and c.mode == 'OBJECT': left = next((r.width for r in c.area.regions if r.type == 'TOOLS'), 0); label(c, left + 16, 16)
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+def draw_2d():
+    try:
+        c = bpy.context; s = session.S; r = c.region
+        if s is None or s.sel is None or c.space_data.image != s.img: return
+        x0, y0, x1, y1 = s.sel_box; q = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]; outline(q, (0, 0, 0, 1), 3); outline(q, (1, .8, .2, 1), 1.5)
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+
+# ---------------------------------------------------------------- interface
+def header(c, l):
+    p = P(c); l.prop(p, 'tool', text=''); r = l.row(align=True); r.scale_x = .5; r.prop(p, 'main', text=''); r.prop(p, 'second', text=''); l.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); l.prop(p, 'size'); l.prop(p, 'pattern', text='')
+class PP_UL_layers(bpy.types.UIList):
+    def draw_item(self, c, l, data, it, ic, ad, an): r = l.row(align=True); r.prop(it, 'visible', text='', emboss=False, icon='HIDE_OFF' if it.visible else 'HIDE_ON'); r.prop(it, 'name', text='', emboss=False); r.prop(it, 'locked', text='', emboss=False, icon='LOCKED' if it.locked else 'UNLOCKED')
+    def filter_items(self, c, data, prop): n = len(getattr(data, prop)); return [], [n - 1 - i for i in range(n)]
+class Panel: bl_region_type = 'UI'; bl_category = 'Pixel Painter'
+def ui_main(self, c):
+    l = self.layout; p = P(c); s = session.S; ob, node, img = active_canvas(c)
+    if c.area.type == 'IMAGE_EDITOR' and c.space_data.image: img = c.space_data.image
+    r = l.row(); r.scale_y = 1.4; r.operator('pixel_painter.start', icon='BRUSH_DATA')
+    if img: l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE')
+    else: l.label(text='No color texture on this object', icon='INFO')
+    r = l.row(align=True); r.operator('pixel_painter.setup', icon='MOD_UVPROJECT'); r.operator('pixel_painter.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
+    r = l.row(align=True); r.operator('pixel_painter.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
+def ui_uv(self, c):
+    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV')
+    if s and s.grid_share is not None and s.ob and s.ob == c.active_object: l.label(text='%d%% of UV corners on the grid' % (s.grid_share * 100), icon='CHECKMARK' if s.grid_share > .995 else 'INFO')
+    if c.area.type == 'IMAGE_EDITOR' and c.mode == 'EDIT_MESH': l.prop(c.space_data.uv_editor, 'pixel_round_mode', text='While moving UVs')
+def ui_brush(self, c):
+    l = self.layout; p = P(c); g = l.grid_flow(row_major=True, columns=5, even_columns=True, align=True); g.scale_y = 1.3
+    for t in TOOLS: g.prop_enum(p, 'tool', t[0], text='')
+    l.label(text='%s  (%s)' % (next(t[1] for t in TOOLS if t[0] == p.tool), KEYS[p.tool])); q = l.column(align=True); t = p.tool
+    if t in {'PENCIL', 'ERASER', 'LINE', 'RECT', 'ELLIPSE', 'SHADE'}: r = q.row(align=True); r.prop(p, 'size'); r.prop(p, 'shape', text='')
+    if t not in {'PICK', 'SELECT', 'SHADE'}: q.prop(p, 'opacity')
+    if t not in {'PICK', 'SELECT', 'STAMP'}: q.prop(p, 'pattern', text='')
+    if t == 'PENCIL': l.prop(p, 'perfect')
+    if t in {'RECT', 'ELLIPSE'}: l.prop(p, 'filled')
+    if t == 'FILL': l.prop(p, 'fill', text=''); l.prop(p, 'tol')
+    if t == 'SHADE': l.label(text='Left: lighter   Right: darker'); l.label(text='Stops at the ends of a color family')
+    if t == 'STAMP': l.prop(p, 'stamp', text=''); r = l.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
+    if t == 'SELECT':
+        r = l.row(align=True)
+        for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixel_painter.clip', text=n).do = d
+    r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
+def ui_color(self, c):
+    l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
+    for i, k in enumerate(p.palette): g.operator('pixel_painter.swatch', text='', icon_value=icon(k.color), emboss=False).i = i
+    l.prop(p, 'ramp'); r = l.row(align=True); r.operator('pixel_painter.palette', text='Add', icon='ADD').do = 'ADD'; r.operator('pixel_painter.palette', text='From texture').do = 'IMAGE'
+    r = l.row(align=True); r.operator('pixel_painter.palette', text='Truck').do = 'TRUCK'; r.operator('pixel_painter.palette', text='Greys').do = 'GREYS'; r.operator('pixel_painter.palette', text='Clear').do = 'CLEAR'
+    r = l.row(align=True); r.operator('pixel_painter.load_palette', text='Load'); r.operator('pixel_painter.save_palette', text='Save')
+def ui_layers(self, c):
+    l = self.layout; s = session.S
+    if s is None or s.img is None: l.label(text='Press Start Painting first'); return
+    q = s.img.pixel_painter; r = l.row(); r.template_list('PP_UL_layers', '', q, 'layers', q, 'active', rows=4); k = r.column(align=True)
+    for d, i in (('ADD', 'ADD'), ('DEL', 'REMOVE'), ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN'), ('COPY', 'DUPLICATE'), ('MERGE', 'TRIA_DOWN_BAR')): k.operator('pixel_painter.layer', text='', icon=i).do = d
+    if 0 <= q.active < len(q.layers): it = q.layers[q.active]; r = l.row(align=True); r.prop(it, 'mode', text=''); r.prop(it, 'opacity', text='')
+UI = []
+for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
+    for n, lab, fn in (('main', 'Pixel Painter', ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
+        UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn}))
+
+# ---------------------------------------------------------------- keeping work safe
+@persistent
+def on_save(*a): store_all()
+@persistent
+def on_load_pre(*a):
+    try: store_all()
+    except Exception: ERR.append(traceback.format_exc())
+    forget(); GRID[:] = [None, None]
+@persistent
+def on_load(*a):
+    forget(); default_palette(); session.COUNT[0] = max([session.COUNT[0]] + [sc.pixel_painter.step for sc in bpy.data.scenes])
+@persistent
+def on_undo(*a): follow(False)
+@persistent
+def on_redo(*a): follow(True)
+def follow(again):
+    """Blender's undo can roll back the layer lists and pixels of every texture; the sessions put them back"""
+    try:
+        for s in session.POOL.values():
+            s.st = None
+            if s.img: s.restore()
+        sync(bpy.context, again)
+        for s in session.POOL.values():
+            if s.img: s.restore(); s.remember(); k = s.unsaved; s.touch_all(); s.flush(True); s.unsaved = k
+        if session.S and session.S.img is None: session.S = None
+        redraw()
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+def default_palette():
+    for sc in bpy.data.scenes:
+        if not len(sc.pixel_painter.palette): set_palette(sc.pixel_painter, core.parse_palette(TRUCK))
+KEPT = [0.]
+def keeper():
+    """every so often put finished strokes into the .blend data, so auto-save includes them"""
+    s = session.S; last = max([q.last_flush for q in session.POOL.values() if q.changed] or [0.])
+    if last and time.perf_counter() - last < 4 and time.perf_counter() - KEPT[0] < 120: return 4.                                # wait for a pause in the painting
+    KEPT[0] = time.perf_counter()
+    try: store_all()
+    except Exception: ERR.append(traceback.format_exc())
+    return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
+def first(): default_palette()
+
+CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_start, PP_UL_layers] + UI
+HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
+DRAW = []
+def register():
+    global icons
+    import bpy.utils.previews; icons = bpy.utils.previews.new()
+    for k in CLASSES: bpy.utils.register_class(k)
+    bpy.types.Image.pixel_painter = PointerProperty(type=PP_Image); bpy.types.Scene.pixel_painter = PointerProperty(type=PP_Scene)
+    if not bpy.app.background:
+        for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.register_tool(t, separator=True)
+        DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_3d, (), 'WINDOW', 'POST_VIEW'))); DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_label, (), 'WINDOW', 'POST_PIXEL'))); DRAW.append((bpy.types.SpaceImageEditor, bpy.types.SpaceImageEditor.draw_handler_add(draw_2d, (), 'WINDOW', 'POST_PIXEL')))
+    for h, f in HANDLERS: h.append(f)
+    bpy.app.timers.register(keeper, first_interval=20, persistent=True); bpy.app.timers.register(first, first_interval=.1)
+def unregister():
+    global icons
+    try: store_all(); forget()
+    except Exception: pass
+    for t in (keeper, first, wake):
+        if bpy.app.timers.is_registered(t): bpy.app.timers.unregister(t)
+    for h, f in HANDLERS:
+        if f in h: h.remove(f)
+    for sp, d in DRAW: sp.draw_handler_remove(d, 'WINDOW')
+    DRAW.clear()
+    if not bpy.app.background:
+        for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.unregister_tool(t)
+    del bpy.types.Image.pixel_painter; del bpy.types.Scene.pixel_painter
+    for k in reversed(CLASSES): bpy.utils.unregister_class(k)
+    bpy.utils.previews.remove(icons)

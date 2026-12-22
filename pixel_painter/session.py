@@ -1,0 +1,408 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""A painting session: the canvas, its layers, the model lookup and strokes. The modal operator only feeds it hits."""
+import bpy, math, time, uuid, numpy as np
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+from . import core
+
+S = None                      # the session of the active object, or None
+HISTORY = 100
+POOL = {}                     # every session of this file, by image name; they stay alive when you switch objects
+LOG, REDO = [], []            # one history for all objects: {n: number, names: images it touched, pushed: is it a Blender undo step too}
+GROUP = None                  # images touched by the stroke being finished
+QUIET = [False]               # true while layer properties are set by code, so they do not trigger a redraw each
+CLIP = [None]                 # copied pixels, shared by all textures
+COUNT = [0]
+
+def number():
+    """number of the next history entry; always above what is written in the file, also when the add-on is switched on later"""
+    COUNT[0] = max([COUNT[0]] + [k.pixel_painter.step for k in bpy.data.scenes]); return COUNT[0] + 1
+def note(s):
+    """add the entry just put on this session's undo stack to the shared history"""
+    if GROUP is None: commit([s.img_name])
+    elif s.img_name not in GROUP: GROUP.append(s.img_name)
+def commit(names):
+    COUNT[0] = number(); LOG.append(dict(n=COUNT[0], names=list(names), pushed=False)); del LOG[:-300]; REDO.clear()
+    for q in POOL.values(): q.redo_stack.clear()
+def end_all(sessions):
+    """finish one stroke that may run over several textures: it becomes one undo step"""
+    global GROUP
+    GROUP = []
+    try:
+        for s in sessions:
+            if s.st is not None: s.end()
+    finally:
+        g = GROUP; GROUP = None
+        if g: commit(g)
+    return bool(g)
+
+def signature(ob):
+    """changes whenever shape, UVs, modifiers or materials change"""
+    me = ob.data; u = 0.
+    if (len(ob.modifiers) or me.shape_keys) and ob.mode == 'OBJECT': me = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    v = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', v)
+    if me.uv_layers.active: a = np.empty(len(me.loops) * 2, np.float32); me.uv_layers.active.uv.foreach_get('vector', a); u = float((np.nan_to_num(a) * (np.arange(len(a)) % 97 + 1)).sum())
+    return len(me.vertices), len(me.loops), float((np.nan_to_num(v) * (np.arange(len(v)) % 89 + 1)).sum()), u, len(ob.modifiers), tuple((m.material.name, k.image.name if (k := canvas_node(m.material)) and k.image else '') if m.material else '' for m in ob.material_slots)
+
+def read(img):
+    a = np.empty(len(img.pixels), np.float32); img.pixels.foreach_get(a); return np.rint(np.clip(a, 0, 1) * 255).astype(np.uint8).reshape(img.size[1], img.size[0], 4)
+
+def write(img, data):
+    img.pixels.foreach_set((data.astype(np.float32) / 255).ravel()); show(img)
+
+def show(img):
+    """make every viewport pick up new pixels at once: a plain redraw reuses the picture that is already on screen"""
+    img.update(); img.update_tag()
+    for w in bpy.context.window_manager.windows:
+        for a in w.screen.areas:
+            if a.type in {'VIEW_3D', 'IMAGE_EDITOR', 'NODE_EDITOR'}:
+                for r in a.regions:
+                    if r.type == 'WINDOW': r.tag_redraw()
+
+def checksum(a): return str(int(a.astype(np.uint64).sum())) + ':' + str(int((a.astype(np.uint64).ravel()[::7] * np.arange(1, a.size // 7 + 2, dtype=np.uint64)[:len(a.ravel()[::7])]).sum() % (1 << 61)))
+
+def canvas_node(mat):
+    """image node that feeds Base Color, else the active or first image node"""
+    if not mat or not mat.node_tree: return None
+    nt = mat.node_tree
+    for n in nt.nodes:
+        if n.type == 'BSDF_PRINCIPLED':
+            todo = [l.from_node for l in n.inputs['Base Color'].links]; seen = set()
+            while todo:
+                k = todo.pop()
+                if k.name in seen: continue
+                seen.add(k.name)
+                if k.type == 'TEX_IMAGE' and k.image: return k
+                todo += [l.from_node for i in k.inputs for l in i.links]
+    a = nt.nodes.active
+    if a and a.type == 'TEX_IMAGE' and a.image: return a
+    return next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image), None)
+
+class Hit:
+    __slots__ = ('x', 'y', 'isl', 'tri', 'co', 'ob', 's')
+    def __init__(s, x, y, isl=-1, tri=-1, co=None): s.x, s.y, s.isl, s.tri, s.co = x, y, isl, tri, co; s.ob = s.s = None
+
+class Session:
+    def __init__(s, img, ob):
+        s.geos = {}; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
+        s.bvh = None; s.owner = None; s.grid_share = None; s.bleed = None; s.load_layers(img); s.out = read(img); s.buf = s.out.astype(np.float32) / 255
+        if ob: s.use(ob)
+        f = s.flat((0, 0, s.W, s.H)); m = (f != s.out).any(-1)                             # out always mirrors the image; padding texels may differ from the layers
+        if s.bleed is not None: m.ravel()[s.bleed[0]] = False
+        if m.any(): s.touch_all(); s.flush(True)
+        s.remember()
+    @property
+    def img(s): return bpy.data.images.get(s.img_name)
+    @property
+    def ob(s): return bpy.data.objects.get(s.ob_name)
+    # ------------------------------------------------ layers
+    def load_layers(s, img):
+        p = img.pixel_painter; cur = read(img); s.data = {}; ok = len(p.layers) > 0
+        for it in p.layers:
+            im = bpy.data.images.get(it.store)
+            if len(p.layers) == 1 and not it.store: s.data[it.uid] = cur.copy()
+            elif im and tuple(im.size) == (s.W, s.H): s.data[it.uid] = read(im)
+            else: ok = False
+        if not ok:
+            for it in p.layers: s.drop_store(it)
+            p.layers.clear(); s.data = {}; it = s.new_item(p, 'Base'); s.data[it.uid] = cur.copy(); p.active = 0
+        elif p.check and p.check != checksum(cur) and len(p.layers) > 1:          # edited elsewhere since: keep both
+            it = s.new_item(p, 'Edited outside'); s.data[it.uid] = cur.copy(); p.active = len(p.layers) - 1
+    @staticmethod
+    def new_item(p, name): it = p.layers.add(); it.uid = uuid.uuid4().hex[:10]; it.name = name; return it
+    @staticmethod
+    def drop_store(it):
+        im = bpy.data.images.get(it.store) if it.store else None
+        if im: bpy.data.images.remove(im)
+    KEEP = ('uid', 'name', 'store', 'visible', 'locked', 'opacity', 'mode')
+    def remember(s):
+        L = s.img.pixel_painter.layers
+        if len(L) and all(i.uid in s.data for i in L): s.meta = [{k: getattr(i, k) for k in s.KEEP} for i in L]; s.meta_active = s.img.pixel_painter.active
+    def restore(s, force=False):
+        """put the layer list back if something outside the session removed or changed its entries"""
+        p = s.img.pixel_painter
+        if not force and len(p.layers) and {i.uid for i in p.layers} == {m['uid'] for m in s.meta}: return
+        was = QUIET[0]; QUIET[0] = True
+        try:
+            p.layers.clear()
+            for m in s.meta:
+                it = p.layers.add()
+                for k, v in m.items(): setattr(it, k, v)
+            p.active = min(s.meta_active, len(p.layers) - 1)
+        finally: QUIET[0] = was
+    def state(s): s.remember(); return [dict(m) for m in s.meta], s.meta_active, dict(s.data)      # arrays are shared on purpose: undoing the strokes first brings them back
+    def log_layers(s, before):
+        """make a change to the layer list one undo step"""
+        s.undo_stack.append(('#lay', before, s.state(), None, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); note(s)
+    def stack(s): return [(s.data[i.uid], i.visible, i.opacity, i.mode) for i in s.img.pixel_painter.layers if i.uid in s.data]
+    def item(s): p = s.img.pixel_painter; return p.layers[min(max(p.active, 0), len(p.layers) - 1)]
+    @property
+    def cur(s): return s.data[s.item().uid]
+    def flat(s, r):
+        L = s.stack(); return core.composite(L, r) if L else np.zeros((r[3] - r[1], r[2] - r[0], 4), np.uint8)
+    # ------------------------------------------------ model lookup
+    GEO = ('bvh', 'owner', 'bleed', 'grid', 'grid_share', 'V', 'T', 'UV', 'N', 'ok', 'isl')
+    def use(s, ob, check=True):
+        """look up pixels on this object; several objects can share one texture"""
+        g = s.geos.get(ob.name)
+        if g and check and g[0] != signature(ob): s.geos.clear(); g = None                       # UVs or shape changed: padding of its neighbours is out of date too
+        if g is None:
+            for k in s.GEO: setattr(s, k, None)
+            s.build(ob)
+            if s.owner is not None:
+                m = s.owner >= 0
+            s.geos[ob.name] = g = (signature(ob), {k: getattr(s, k) for k in s.GEO}); s.ob_name = ob.name
+            if s.owner is not None and (s.flat((0, 0, s.W, s.H)) != s.out)[m].any(): k = s.unsaved; s.touch_all(); s.flush(True); s.unsaved = k      # pixels that were padding before the UVs changed
+        elif s.ob_name != ob.name or s.bvh is not g[1]['bvh']:
+            o = s.geos.get(s.ob_name)
+            if o and o[1]['bvh'] is s.bvh: o[1]['grid'] = s.grid                                   # keep the drawn grid for when we come back
+            for k, v in g[1].items(): setattr(s, k, v)
+        s.ob_name = ob.name
+    def pads(s):
+        """padding of every object on this texture"""
+        out = []
+        for n, (sig, g) in sorted(s.geos.items()):
+            ob = bpy.data.objects.get(n)
+            if ob is None or ob.type != 'MESH' or signature(ob) != sig: del s.geos[n]
+            elif g['bleed'] is not None: out.append(g['bleed'])                                # always the same order, so undo gives back exactly the same picture
+        if len(out) > 1:                                                                        # one model's padding never covers another model's pixels
+            own = np.zeros(s.W * s.H, bool)
+            for _, g in s.geos.values():
+                if g['owner'] is not None: own |= g['owner'].ravel() >= 0
+            out = [(b[0][k], b[1][k]) for b in out for k in (~own[b[0]],)]
+        return out
+    def build(s, ob):
+        dg = bpy.context.evaluated_depsgraph_get(); ev = ob.evaluated_get(dg) if ob.mode != 'EDIT' else ob; me = ev.to_mesh() if ev is not ob else ob.data
+        s.bvh = None; s.grid = None
+        uvl = me.uv_layers.active
+        if not uvl or not len(me.polygons): 
+            if ev is not ob: ev.to_mesh_clear()
+            return False
+        me.calc_loop_triangles(); n = len(me.loop_triangles); V = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', V); s.V = V.reshape(-1, 3).astype(float); T = np.empty(n * 3, np.int32); me.loop_triangles.foreach_get('vertices', T); s.T = T.reshape(-1, 3); L = np.empty(n * 3, np.int32); me.loop_triangles.foreach_get('loops', L)
+        U = np.empty(len(me.loops) * 2, np.float32); uvl.uv.foreach_get('vector', U); U = np.clip(np.nan_to_num(U, nan=0., posinf=0., neginf=0.), -1e4, 1e4); s.UV = U.reshape(-1, 2)[L].reshape(-1, 3, 2).astype(float) * (s.W, s.H); mi = np.empty(n, np.int32); me.loop_triangles.foreach_get('material_index', mi)
+        good = [bool((k := canvas_node(m.material)) and k.image and k.image.name == s.img_name) for m in ob.material_slots] or [True]; s.ok = np.array([good[min(i, len(good) - 1)] for i in mi], bool)
+        if not s.ok.any(): s.ok[:] = True
+        s.grid_share = float((np.abs(s.UV[s.ok] - np.rint(s.UV[s.ok])).max(-1) < .02).mean())
+        s.UV -= np.floor(s.UV.mean(1) / (s.W, s.H))[:, None] * (s.W, s.H)                # tiles outside 0..1 wrap back
+        s.bvh = BVHTree.FromPolygons([Vector(v) for v in s.V], [tuple(map(int, t)) for t in s.T], all_triangles=True); a, b, c = s.V[s.T[:, 0]], s.V[s.T[:, 1]], s.V[s.T[:, 2]]; s.N = np.cross(b - a, c - a); s.N /= np.maximum(np.linalg.norm(s.N, axis=1), 1e-12)[:, None]
+        if ev is not ob: ev.to_mesh_clear()
+        par = list(range(n))
+        def find(i):
+            while par[i] != i: par[i] = par[par[i]]; i = par[i]
+            return i
+        E = {}
+        for i in range(n):
+            for k in range(3):
+                j = (k + 1) % 3; e = tuple(sorted(((int(s.T[i, k]), *np.round(s.UV[i, k], 2)), (int(s.T[i, j]), *np.round(s.UV[i, j], 2)))))
+                if e in E: par[find(i)] = find(E[e])
+                else: E[e] = i
+        s.owner = np.full((s.H, s.W), -1, np.int32)
+        for i in np.flatnonzero(s.ok):
+            ys, xs = core.raster(s.UV[i], s.W, s.H); r = find(int(i))
+            for o in np.unique(s.owner[ys, xs]):
+                if o >= 0 and find(int(o)) != r: par[find(int(o))] = r
+            s.owner[ys, xs] = r
+        lut = np.array([find(i) for i in range(n)], np.int32); s.isl = lut; m = s.owner >= 0; s.owner[m] = lut[s.owner[m]]; s.bleed = core.bleed_map(m, 2); o = s.others(ob)
+        if o is not None: k = ~o.ravel()[s.bleed[0]]; s.bleed = (s.bleed[0][k], s.bleed[1][k])          # padding never covers another model's pixels
+        return True
+    def others(s, ob):
+        """texels that other models use on this same texture"""
+        out = None; done = {ob.data.name}; left = 30000
+        for k in bpy.data.objects:
+            if k.type != 'MESH' or not k.users_scene or k.data.name in done or not k.data.uv_layers.active: continue
+            use = [i for i, m in enumerate(k.material_slots) if (n := canvas_node(m.material)) and n.image and n.image.name == s.img_name]
+            if not use: continue
+            me = k.data; done.add(me.name); me.calc_loop_triangles(); left -= len(me.loop_triangles)
+            if left < 0: break
+            if out is None: out = np.zeros((s.H, s.W), bool)
+            U = np.empty(len(me.loops) * 2, np.float32); me.uv_layers.active.uv.foreach_get('vector', U); U = np.clip(np.nan_to_num(U, nan=0., posinf=0., neginf=0.), -1e4, 1e4).reshape(-1, 2) * (s.W, s.H)
+            for t in me.loop_triangles:
+                if t.material_index in use or len(k.material_slots) == 1: q = U[list(t.loops)].astype(float); q -= np.floor(q.mean(0) / (s.W, s.H)) * (s.W, s.H); ys, xs = core.raster(q, s.W, s.H); out[ys, xs] = True
+        return out
+    def texel(s, tri, co):
+        a, b, c = s.V[s.T[tri]]; p = np.array(co); v0, v1, v2 = b - a, c - a, p - a; d00, d01, d11, d20, d21 = v0 @ v0, v0 @ v1, v1 @ v1, v2 @ v0, v2 @ v1; q = d00 * d11 - d01 * d01
+        if abs(q) < 1e-20: return None
+        v = (d11 * d20 - d01 * d21) / q; w = (d00 * d21 - d01 * d20) / q; return s.UV[tri, 0] * (1 - v - w) + s.UV[tri, 1] * v + s.UV[tri, 2] * w
+    def hit_at(s, tri, co):
+        if not s.ok[tri]: return None
+        u = s.texel(tri, co)
+        if u is None: return None
+        x, y = int(math.floor(u[0])), int(math.floor(u[1])); lo, hi = np.floor(s.UV[tri].min(0) + 1e-4), np.ceil(s.UV[tri].max(0) - 1e-4) - 1; x = int(min(max(x, lo[0]), max(hi[0], lo[0]))); y = int(min(max(y, lo[1]), max(hi[1], lo[1]))); return Hit(x % s.W, y % s.H, int(s.isl[tri]), int(tri), tuple(co))
+    def ray(s, o, d, cull=True):
+        """origin and direction in object space. cull: skip faces that point away, as with backface culling on"""
+        if s.bvh is None: return None
+        o, d = Vector(o), Vector(d)
+        if d.length < 1e-12: return None
+        d.normalize()
+        if not cull:                                                                            # what you see is the first face, unless a front face lies right on it
+            co, n, i, dist = s.bvh.ray_cast(o, d)
+            if co is None: return None
+            if float(s.N[i] @ np.array(d)) >= 0:
+                near = max(float(np.ptp(s.V, axis=0).max()) * 1e-4, 1e-5); p = co + d * near * .01
+                for _ in range(4):
+                    q = s.bvh.ray_cast(p, d, near)
+                    if q[0] is None: break
+                    if float(s.N[q[2]] @ np.array(d)) < 0: return s.hit_at(q[2], q[0])
+                    p = q[0] + d * near * .01
+            return s.hit_at(i, co)
+        for _ in range(64):
+            co, n, i, dist = s.bvh.ray_cast(o, d)
+            if co is None: return None
+            if float(s.N[i] @ np.array(d)) < 0: return s.hit_at(i, co)
+            o = co + d * max(1e-5, dist * 1e-6)
+        return None
+    def mirrored(s, h, ax):
+        if h.co is None: return Hit(s.W - 1 - h.x if ax == 0 else h.x, s.H - 1 - h.y if ax == 1 else h.y)
+        c = Vector(h.co); c[ax] = -c[ax]; co, n, i, d = s.bvh.find_nearest(c); return s.hit_at(i, co) if co is not None and d < .02 * (np.ptp(s.V, axis=0).max() + 1e-9) else None
+    # ------------------------------------------------ screen output
+    def touch(s, r):
+        r = (max(r[0], 0), max(r[1], 0), min(r[2], s.W), min(r[3], s.H))
+        if r[2] <= r[0] or r[3] <= r[1]: return
+        d = s.dirty; s.dirty = r if d is None else (min(d[0], r[0]), min(d[1], r[1]), max(d[2], r[2]), max(d[3], r[3]))
+    def touch_all(s): s.touch((0, 0, s.W, s.H))
+    def flush(s, force=False, bleed=True):
+        im = s.img
+        if s.dirty is None or im is None: return
+        now = time.perf_counter()
+        if not force and now - s.last_flush < max(.012, 2 * s.cost): return
+        x0, y0, x1, y1 = s.dirty; c = s.flat(s.dirty); s.out[y0:y1, x0:x1] = c; s.buf[y0:y1, x0:x1] = c.astype(np.float32) / 255
+        for t, f in (s.pads() if bleed and force else ()):
+            s.out.reshape(-1, 4)[t] = s.out.reshape(-1, 4)[f]; s.buf.reshape(-1, 4)[t] = s.buf.reshape(-1, 4)[f]
+        im.pixels.foreach_set(s.buf.ravel()); show(im); s.dirty = None; s.unsaved = s.changed = True; s.last_flush = time.perf_counter(); s.cost = s.last_flush - now
+    # ------------------------------------------------ strokes
+    def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True):
+        s.restore(); it = s.item()
+        if it.locked or not it.visible: return False
+        s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, path=[]); return True
+    def _allowed(s, xs, ys, isl):
+        m = (xs >= 0) & (ys >= 0) & (xs < s.W) & (ys < s.H); xs, ys, isl = xs[m], ys[m], isl[m] if isinstance(isl, np.ndarray) else isl
+        if s.st['inside'] and s.owner is not None:
+            i = isl if isinstance(isl, np.ndarray) else np.full(len(xs), isl); k = (i < 0) | (s.owner[ys, xs] == i); xs, ys = xs[k], ys[k]
+        if s.sel is not None: k = s.sel[ys, xs]; xs, ys = xs[k], ys[k]
+        k = core.pattern(s.st['pat'], xs, ys); return xs[k], ys[k]
+    def put(s, xs, ys, isl=-1, colors=None):
+        """paint texels once per stroke. colors: optional RGBA per texel"""
+        xs, ys = np.asarray(xs, int).ravel(), np.asarray(ys, int).ravel()
+        if colors is not None:                                                              # keep colours lined up with the texels that survive
+            tmp = np.zeros((s.H, s.W, 4), np.uint8); k = (xs >= 0) & (ys >= 0) & (xs < s.W) & (ys < s.H); tmp[ys[k], xs[k]] = np.asarray(colors)[k]
+        xs, ys = s._allowed(xs, ys, isl); t = s.st; k = ~t['mask'][ys, xs]; xs, ys = xs[k], ys[k]
+        if not len(xs): return
+        d = s.data[t['uid']]; old = t['before'][ys, xs]
+        if t['lock']: k = old[:, 3] > 0; xs, ys, old = xs[k], ys[k], old[k]
+        if not len(xs): return
+        if t['shade']: new = core.shade(old, t['pal'], t['shade'])
+        elif t['erase']: new = old.copy(); new[:, 3] = np.rint(old[:, 3] * (1 - t['op'])); new[new[:, 3] == 0] = 0
+        else:
+            c = np.broadcast_to(t['color'], old.shape) if colors is None else tmp[ys, xs]
+            new = c if t['op'] >= 1 and colors is None else np.rint(core.over(old / 255., c / 255., t['op']) * 255).astype(np.uint8)
+        d[ys, xs] = new; t['mask'][ys, xs] = True; r = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1); q = t['r']; t['r'] = r if q is None else (min(q[0], r[0]), min(q[1], r[1]), max(q[2], r[2]), max(q[3], r[3])); s.touch(r)
+    def reset_stroke(s):
+        t = s.st
+        if t['r']: x0, y0, x1, y1 = t['r']; s.data[t['uid']][y0:y1, x0:x1] = t['before'][y0:y1, x0:x1]; s.touch(t['r'])
+        t['mask'][:] = False; t['r'] = None; t['path'] = []
+    def dab(s, hits, size, shape, perfect=False, mirror=()):
+        o = core.brush(size, shape)
+        for h in hits:
+            if h is None: continue
+            P = s.st['path']; fresh = 0 <= h.x < s.W and 0 <= h.y < s.H and not s.st['mask'][h.y, h.x]
+            if perfect and size == 1 and not mirror and len(P) >= 2:                       # skip the corner of an L, but never a pixel that was already there
+                a, b = P[-2], P[-1]
+                if b[2] and abs(h.x - a[0]) == 1 and abs(h.y - a[1]) == 1 and (b[0], b[1]) in ((a[0], h.y), (h.x, a[1])):
+                    s.data[s.st['uid']][b[1], b[0]] = s.st['before'][b[1], b[0]]; s.st['mask'][b[1], b[0]] = False; s.touch((b[0], b[1], b[0] + 1, b[1] + 1)); P.pop()
+            if not P or P[-1][:2] != (h.x, h.y): P.append((h.x, h.y, fresh)); del P[:-3]
+            todo = [h]
+            for ax in mirror: todo += [q for q in (s.mirrored(k, ax) for k in list(todo)) if q]
+            for q in todo: s.put(q.x + o[:, 0], q.y + o[:, 1], s.home(q))
+    def home(s, h):
+        """piece that limits the brush; none where UVs repeat outside the texture"""
+        return h.isl if h.isl >= 0 and s.owner is not None and 0 <= h.x < s.W and 0 <= h.y < s.H and s.owner[h.y, h.x] == h.isl else -1
+    def join(s, a, b):
+        """fill the gap between two samples if they are on the same island"""
+        if a is None or b is None or a.isl != b.isl or (a.isl >= 0 and max(abs(a.x - b.x), abs(a.y - b.y)) > 24): return [b] if b else []
+        return [Hit(x, y, b.isl, b.tri, b.co) for x, y in core.line(a.x, a.y, b.x, b.y)[1:-1]] + [b]
+    def end(s):
+        t = s.st; s.st = None
+        if t and t['r']:
+            x0, y0, x1, y1 = t['r']; q = np.s_[y0:y1, x0:x1]; s.undo_stack.append((t['uid'], t['r'], t['before'][q].copy(), s.data[t['uid']][q].copy(), number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); s.touch(t['r']); note(s)
+        s.flush(True)
+    def _swap(s, a, b, k, n):
+        while a and (n is None or a[-1][-1] == n):
+            if a[-1][0] == '#geo': return 'GEO'                                                 # a UV change: the operator swaps meshes, materials and session
+            e = a.pop()
+            if e[0] == '#lay':
+                m, act, data = e[k - 1]; now = s.state(); e = (e[0], e[1], now, None, e[-1]) if k == 2 else (e[0], now, e[2], None, e[-1])      # opacity or names changed since: redo brings them back
+                for i in (s.img.pixel_painter.layers if s.img else ()):
+                    if i.uid not in data: s.drop_store(i)                                       # no hidden leftovers in the file
+                s.meta = [dict(q) for q in m]; s.meta_active = act; s.data = dict(data); b.append(e)
+                if s.img: s.restore(True); s.touch_all(); s.flush(True)
+                return True
+            if e[0] in s.data: x0, y0, x1, y1 = e[1]; s.data[e[0]][y0:y1, x0:x1] = e[k]; b.append(e); s.touch(e[1]); s.flush(True); return True
+        return False
+    def undo(s, n=None): return s._swap(s.undo_stack, s.redo_stack, 2, n)                       # n: only the entry of this history number
+    def redo(s, n=None): return s._swap(s.redo_stack, s.undo_stack, 3, n)
+    def fill(s, h, mode, tol):
+        ref = s.out; al = np.ones((s.H, s.W), bool); h = Hit(h.x, h.y, s.home(h))
+        if h.isl >= 0: al = s.owner == h.isl
+        if s.sel is not None: al &= s.sel
+        if mode == 'ISLAND': m = al
+        elif mode == 'COLOR': m = core.similar(ref, h.x, h.y, tol, None if s.sel is None else s.sel); h = Hit(h.x, h.y)
+        else: m = core.flood(core.similar(ref, h.x, h.y, tol, al), h.x, h.y)
+        ys, xs = np.nonzero(m); s.put(xs, ys, h.isl)
+    # ------------------------------------------------ overlays (object space)
+    def quad(s, h, size):
+        """corners of the brush footprint on the face under the cursor"""
+        if h.tri < 0: return None
+        U = s.UV[h.tri]; P = s.V[s.T[h.tri]]; A = np.stack([U[1] - U[0], U[2] - U[0]], 1)
+        if abs(np.linalg.det(A)) < 1e-9: return None
+        o = (size - 1) // 2; x, y = h.x - o, h.y - o; off = s.N[h.tri] * np.ptp(s.V, axis=0).max() * 6e-4; out = []
+        base = np.floor(U.mean(0) / (s.W, s.H)) * (s.W, s.H)
+        for cx, cy in ((x, y), (x + size, y), (x + size, y + size), (x, y + size)): k = np.linalg.solve(A, np.array((cx, cy), float) + base - U[0]); out.append(tuple(P[0] + k[0] * (P[1] - P[0]) + k[1] * (P[2] - P[0]) + off))
+        return out
+    def box_lines(s):
+        """the selection box drawn over the faces it covers"""
+        if getattr(s, '_box', None) and s._box[0] == s.sel_box and s._box[1] is s.UV: return s._box[2]
+        x0, y0, x1, y1 = s.sel_box; out = []; eps = np.ptp(s.V, axis=0).max() * 8e-4; lo, hi = s.UV.min(1), s.UV.max(1)
+        for i in np.flatnonzero(s.ok & (lo[:, 0] <= x1) & (hi[:, 0] >= x0) & (lo[:, 1] <= y1) & (hi[:, 1] >= y0)):
+            U = s.UV[i]; A = np.stack([U[1] - U[0], U[2] - U[0]], 1); d = np.linalg.det(A)
+            if abs(d) < 1e-9: continue
+            I = np.linalg.inv(A); Q = s.V[s.T[i]] + s.N[i] * eps
+            for a, b in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
+                p, q = I @ (np.array(a, float) - U[0]), I @ (np.array(b, float) - U[0]); t0, t1 = 0., 1.
+                for f, g in ((p[0], q[0]), (p[1], q[1]), (1 - p.sum(), 1 - q.sum())):            # clip to the triangle
+                    if f < 0 and g < 0: t0, t1 = 1., 0.
+                    elif f < 0: t0 = max(t0, f / (f - g))
+                    elif g < 0: t1 = min(t1, f / (f - g))
+                if t1 - t0 > 1e-6: out += [tuple(Q[0] + k[0] * (Q[1] - Q[0]) + k[1] * (Q[2] - Q[0])) for k in (p + (q - p) * t0, p + (q - p) * t1)]
+        s._box = (s.sel_box, s.UV, out); return out
+    def grid_lines(s, cap=160000):
+        if s.grid is None:
+            out = []; eps = np.ptp(s.V, axis=0).max() * 4e-4
+            for i in np.flatnonzero(s.ok):
+                U, P = s.UV[i], s.V[s.T[i]] + s.N[i] * eps
+                for ax in (0, 1):
+                    for k in range(int(np.ceil(U[:, ax].min() - 1e-6)), int(np.floor(U[:, ax].max() + 1e-6)) + 1):
+                        pts = []
+                        for a, b in ((0, 1), (1, 2), (2, 0)):
+                            p, q = U[a, ax] - k, U[b, ax] - k
+                            if p * q <= 0 and p != q: t = p / (p - q); pts.append(P[a] + t * (P[b] - P[a]))
+                        if len(pts) >= 2:
+                            d = [np.sum((w - pts[0]) ** 2) for w in pts]; j = int(np.argmax(d))
+                            if d[j] > 0: out += [tuple(pts[0]), tuple(pts[j])]
+                if len(out) > cap: break
+            s.grid = out
+        return s.grid
+    # ------------------------------------------------ keeping the work
+    def store(s):
+        """write layers into the .blend and pack the painted image, so saving the file keeps everything"""
+        im = s.img
+        if im is None: return
+        s.flush(True); p = im.pixel_painter; many = len(p.layers) > 1
+        if many or any(i.opacity < 1 or not i.visible for i in p.layers):
+            for it in p.layers:
+                st = bpy.data.images.get(it.store) if it.store else None
+                if st is None or tuple(st.size) != (s.W, s.H): st = bpy.data.images.new('.pp_' + it.uid, s.W, s.H, alpha=True); st.use_fake_user = True; it.store = st.name
+                write(st, s.data[it.uid]); st.pack()
+        else:
+            for it in p.layers: s.drop_store(it); it.store = ''
+        p.check = checksum(s.out)
+        if s.changed: im.pack(); s.changed = False

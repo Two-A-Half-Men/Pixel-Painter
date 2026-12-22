@@ -1,2 +1,111 @@
-# Pixel-Painter
-A Blender Plugin
+# Pixel Painter
+
+A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
+
+**Current version: 0.3.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+
+## Install
+
+1. Download [`dist/pixel_painter-0.3.1.zip`](dist/pixel_painter-0.3.1.zip). Don't unzip it.
+2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
+3. In the 3D View press **N** and open the **Pixel Painter** tab.
+
+## Quick start
+
+1. Select a model in Object Mode.
+2. If it already has a texture, press **Start Painting**. If not, press **Quick Setup** first: it makes pixel-aligned UVs, a texture and a material.
+3. Press **Flat View** to see the colors without lighting.
+4. Press **Save PNG** to write the texture for your game engine.
+
+## Features
+
+### Painting
+- Paint in the 3D View or in the Image Editor
+- One drag can run across several models with the pencil, eraser, shade and line tools, and may start in empty space
+- Outline that shows exactly which pixels the brush will hit, on any model you can paint
+- Square and round brushes, 1 to 64 px, with opacity
+- Patterns: solid, checker, 12%, 25% and 75% dots, lines
+- Mirror painting on X, Y and Z
+- **Stay on this piece** keeps the brush from spilling onto unrelated parts of the texture
+- **Lock transparency** repaints only pixels that already have color
+- **Thin corners** for clean 1 px outlines
+- Optional pixel grid drawn on the model
+- Padding around every UV piece is filled as you paint, so no seams show, and it never covers another model's pixels
+
+### Tools
+| Tool | Key | What it does |
+|---|---|---|
+| Pencil | B | Draws pixels |
+| Eraser | E | Erases to transparent, showing the layer below |
+| Line | L | Straight line |
+| Rectangle | U | Outline or filled |
+| Ellipse | O | Outline or filled |
+| Fill | G | Connected area, same color everywhere, or the whole piece |
+| Shade | H | Left button lighter, right button darker, within a color family |
+| Stamp | K | Biohazard, bolt, bolted plate, vent, hazard stripes, arrow, or copied pixels, also from another model's texture |
+| Pick | I | Picks a color (Alt+click works in every tool) |
+| Select | M | Box selection; painting stays inside it |
+
+### Colors
+- Main and second color on the left and right mouse buttons
+- 36-color starter palette and a grey palette
+- Load palettes from `.hex`, `.gpl`, `.pal`, `.txt` and `.png`; save as `.hex`
+- Build a palette from the colors in your texture
+- Shade finds color families in the palette by itself and stops at their darkest and lightest color
+
+### Layers
+- Add, delete, duplicate, reorder, merge down, hide, lock, rename
+- Opacity and blend modes: normal, multiply, screen, add, overlay
+- Saved inside the `.blend`
+- Changes made to the texture in other tools are kept as a separate layer (textures up to 1024 x 1024)
+
+### UVs
+- **Snap to Grid** lines UVs up with the texture's pixels: every corner, or whole pieces that keep their shape
+- Snaps all selected models, or only the selected faces in Edit Mode
+- **Pixel Unwrap** lays a model out on the pixel grid by flat areas or along your marked seams, at the pixels per meter you choose
+- Pixel Unwrap can move your painting, layers and the normal, ORM and emissive maps to the new UVs. They go into new textures; the old ones stay in the file
+- Shows how many UV corners are on the grid
+
+### Undo and saving
+- One undo history for all models, newest stroke first
+- Ctrl+Z also undoes strokes while other Blender tools are active
+- Adding, deleting, moving and merging layers can be undone too
+- Unfinished strokes cancel with Esc
+- Painting is packed into the `.blend` on save and included in Blender's auto-save
+- **Save PNG** writes the exact pixels, with no color conversion
+
+## Other shortcuts
+
+| Key | Does |
+|---|---|
+| Left / right button | Main / second color |
+| [ and ] | Brush size |
+| X | Swap colors |
+| Ctrl+C, Ctrl+X, Delete, Ctrl+D | Copy, cut, clear, deselect the selection |
+| Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
+
+On palette swatches: click sets the main color, Shift+click the second, Ctrl+click removes it.
+
+## Good to know
+
+- The PNG on disk only changes when you press Save PNG.
+- Pieces that share UV space change together. Pixel Unwrap gives each its own space.
+- Snapping UVs can shift paint by up to half a pixel.
+- A model without a color texture blocks the brush.
+- Textures linked from another file can't be painted; open the original file instead.
+
+## Not supported yet
+
+Curves, layer masks and groups, dragging a selection to move it, UDIM textures, textures over 4096 px, direct engine export.
+
+## Building the zip
+
+From the `pixel_painter` folder:
+
+```
+blender --command extension build --output-dir ../dist
+```
+
+## License
+
+[GPL-3.0-or-later](LICENSE)
