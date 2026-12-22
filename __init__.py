@@ -9,6 +9,12 @@ from gpu_extras.batch import batch_for_shader
 from . import core, unwrap, session, stamps, maps, symmetry
 from .session import Session, Hit, canvas_node
 
+def version():
+    """from the manifest, so there is one place to change it"""
+    try:
+        with open(os.path.join(os.path.dirname(__file__), 'blender_manifest.toml'), encoding='utf8') as f: return re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M).group(1)
+    except (OSError, AttributeError): return ''
+VERSION = version()
 TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
 TRUCK = '''0f2229 17343c 22505a 33717a 559097 8dbcb8  2c3038 4a5058 6f767d 969c9f b9bdbb d9dad3  10141b 1a212b 28323e 3a4855 52636f 7a8b93
 2a1512 4a2318 74361c a04f22 c87533 e09a52  2a2410 5a4a14 94781a c9a227 e8c94a f8e68a  2a0a10 4e0f16 7f1a1c b02a22 d9493a f58a6a'''
@@ -1106,7 +1112,7 @@ def ui_layers(self, c):
     if 0 <= q.active < len(q.layers): it = q.layers[q.active]; r = l.row(align=True); r.prop(it, 'mode', text=''); r.prop(it, 'opacity', text='')
 UI = []
 for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
-    for n, lab, fn in (('main', 'Pixel Painter', ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
+    for n, lab, fn in (('main', ('Pixel Painter  ' + VERSION).strip(), ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
         UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn, **({'poll': classmethod(lambda cls, c: stamps.canvas_here(c) is None)} if n == 'uv' else {})}))
 
 # ---------------------------------------------------------------- keeping work safe

@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-22
+### Added
+- The version number next to the name at the top of the panel
+
 ## [0.9.0] - 2026-12-22
 ### Added
 - Line Up Pixels: connects crumpled or bent faces on the texture so that pixels line up across every fold, with a limit for how sharp a fold may be
