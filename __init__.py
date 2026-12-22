@@ -630,7 +630,7 @@ def fresh(c):
 def wish(ob, img, new=None):
     """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None"""
     if new is not None: img['pixel_painter_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
-    try: k = json.loads(img.get('pixel_painter_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) == 5 else None
+    try: k = json.loads(img.get('pixel_painter_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6) else None
     except (ValueError, TypeError): return None
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
@@ -668,6 +668,7 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
     bl_idname = 'pixel_painter.unwrap'; bl_label = 'Pixel Unwrap'
     how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts')])
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
+    middle: EnumProperty(name='Middle', items=[('LINE', 'Between two pixels', 'The middle of the model runs exactly between two pixels, and both sides get the same grid, mirrored. Best for symmetric painting'), ('PIXEL', 'Through a pixel', 'One column of pixels sits exactly on the middle of the model, for a one pixel wide line down the center'), ('NONE', 'Off', 'Pieces line up by their outer edge only')])
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); angle: FloatProperty(name='Flat area angle', default=15, min=0, max=60, description='Faces within this many degrees share one piece')
     paint: EnumProperty(name='Painting', items=[('KEEP', 'Move it to the new UVs', 'Makes a new texture and material with your painting, layers and the other maps in their new places. The old ones stay in the file'), ('LEAVE', 'Leave the texture alone', 'Only the UVs change, so what is painted will not line up any more')])
     corners: BoolProperty(name='Snap every corner too', default=False, description='Also round the corners inside each piece. Slightly bends slanted and round shapes')
@@ -678,11 +679,13 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
             return bpy.ops.pixel_painter.setup('INVOKE_DEFAULT')
         k = unwrap.density_of(ob, *img.size); self.now = k; w = wish(ob, img); self.density = w[0] if w else round(k, 1) if k > .5 else 12
         if w: self.fit = w[2]; self.angle = w[1]
+        if w and len(w) > 4: self.middle = w[4]
         return c.window_manager.invoke_props_dialog(self, width=340)
     def draw(self, c):
         l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density'); l.prop(self, 'fit')
         if self.how == 'FLAT': l.prop(self, 'angle', text='Flat angle (degrees)')
-        q = l.row(); q.active = self.fit == 'WHOLE'; q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        else: l.prop(self, 'middle')
+        q = l.row(); q.active = self.fit == 'WHOLE' and not (self.how == 'SEAMS' and self.middle == 'PIXEL'); q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
         if getattr(self, 'now', 0): b.label(text='Now: %.1f pixels per meter (typical)' % self.now)
         if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
         else: b.label(text='What is painted will not line up any more.', icon='ERROR')
@@ -698,15 +701,16 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
         s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
         # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
-        same = [round(v, 4) if isinstance(v, float) else v for v in q] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
-        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
+        same = [round(v, 4) if isinstance(v, float) else v for v in q[:4]] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
+        mid = self.how == 'SEAMS' and self.middle != 'NONE'; mir = unwrap.mirror(ob) if mid else None; half = .5 if self.middle == 'PIXEL' else 0.
+        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole, mir=mir, half=half) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
         if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
         W, H, n = r
-        if self.corners and whole: unwrap.snap(me, W, H)
-        msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H); new = img
+        if self.corners and whole and not (mir and half): unwrap.snap(me, W, H)
+        msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H) + ('. No middle found: the two sides of this model differ' if mid and not mir else ''); new = img
         if keep:
             layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
-        wish(ob, new, [self.density, self.angle, self.fit, self.how]); s = fresh(c)
+        wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle]); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
 class PP_OT_flow(UVOp, bpy.types.Operator):

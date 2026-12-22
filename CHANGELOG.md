@@ -6,6 +6,13 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.5] - 2026-12-22
+### Added
+- Pixel Unwrap with My seams: a Middle setting. *Between two pixels* puts the center line of a symmetric model exactly on a grid line, *Through a pixel* puts one column of pixels on it
+- With Middle on, left and right pieces get mirrored grids, so symmetric painting matches pixel for pixel
+### Fixed
+- My seams lined pieces up by their outer edge, so the grid could sit off center on the middle of the model
+
 ## [0.9.4] - 2026-12-22
 ### Added
 - Pixel Unwrap and Quick Setup: Exact size, where every pixel has exactly the pixels per meter you type
