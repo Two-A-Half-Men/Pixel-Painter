@@ -88,7 +88,7 @@ class Hit:
 
 class Session:
     def __init__(s, img, ob):
-        s.geos = {}; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
+        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
         s.bvh = None; s.owner = None; s.grid_share = None; s.bleed = None; s.load_layers(img); s.out = read(img); s.buf = s.out.astype(np.float32) / 255
         if ob: s.use(ob)
         f = s.flat((0, 0, s.W, s.H)); m = (f != s.out).any(-1)                             # out always mirrors the image; padding texels may differ from the layers
@@ -269,15 +269,39 @@ class Session:
         if s.dirty is None or im is None: return
         now = time.perf_counter()
         if not force and now - s.last_flush < max(.012, 2 * s.cost): return
+        if s.st and s.st['maps']: s.map_update(s.dirty)
+        for n, a in s.mapflush.items():
+            i = bpy.data.images.get(n)
+            if i and tuple(i.size) == (a.shape[1], a.shape[0]): write(i, a); s.mapdirty.add(n)
+        s.mapflush = {}
         x0, y0, x1, y1 = s.dirty; c = s.flat(s.dirty); s.out[y0:y1, x0:x1] = c; s.buf[y0:y1, x0:x1] = c.astype(np.float32) / 255
         for t, f in (s.pads() if bleed and force else ()):
             s.out.reshape(-1, 4)[t] = s.out.reshape(-1, 4)[f]; s.buf.reshape(-1, 4)[t] = s.buf.reshape(-1, 4)[f]
         im.pixels.foreach_set(s.buf.ravel()); show(im); s.dirty = None; s.unsaved = s.changed = True; s.last_flush = time.perf_counter(); s.cost = s.last_flush - now
     # ------------------------------------------------ strokes
-    def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True):
+    def begin(s, color, erase=False, opacity=1., pat='SOLID', lock=False, shade=0, pal=None, keep_inside=True, paint=True, maps=()):
+        """paint: change the color. maps: (image name, channels, times brush color?, value) of other textures to paint along"""
         s.restore(); it = s.item()
         if it.locked or not it.visible: return False
-        s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, path=[]); return True
+        s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, path=[], paint=paint, maps=[], ink=None)
+        for n, ch, ink, v in maps:
+            i = bpy.data.images.get(n)
+            if i is None: continue
+            k = next((k for k in s.st['maps'] if k['name'] == n), None)
+            if k is None: a = read(i); k = dict(name=n, before=a.copy(), now=a, sets=[]); s.maps[n] = a; s.st['maps'].append(k)
+            k['sets'].append((ch, ink, v))
+        if s.st['maps']: s.st['ink'] = np.zeros((s.H, s.W, 4), np.uint8)
+        return True
+    def map_update(s, q):
+        """bring the other textures up to date inside a canvas rectangle. They may have another size than the canvas"""
+        t = s.st; x0, y0, x1, y1 = q
+        for k in t['maps']:
+            B, A = k['before'], k['now']; H, W = B.shape[:2]; u0, u1, v0, v1 = x0 * W // s.W, -(-x1 * W // s.W), y0 * H // s.H, -(-y1 * H // s.H); yy, xx = ((np.arange(v0, v1) + .5) * s.H / H).astype(int), ((np.arange(u0, u1) + .5) * s.W / W).astype(int)
+            ink = t['ink'][yy][:, xx].astype(np.float32); a = (ink[..., 3] / 255 * t['mask'][yy][:, xx])[..., None]; b = B[v0:v1, u0:u1]; o = b.astype(np.float32)
+            for ch, color, v in k['sets']:
+                for c in ch: o[..., c:c + 1] = o[..., c:c + 1] * (1 - a) + (ink[..., c:c + 1] * v if color else 255 * v) * a
+            if any(color for _, color, _ in k['sets']): o[..., 3:] = np.where(a > 0, 255, o[..., 3:])
+            A[v0:v1, u0:u1] = np.rint(o).astype(np.uint8); s.mapflush[k['name']] = A
     def _allowed(s, xs, ys, isl):
         m = (xs >= 0) & (ys >= 0) & (xs < s.W) & (ys < s.H); xs, ys, isl = xs[m], ys[m], isl[m] if isinstance(isl, np.ndarray) else isl
         if s.st['inside'] and s.owner is not None:
@@ -298,12 +322,15 @@ class Session:
         elif t['erase']: new = old.copy(); new[:, 3] = np.rint(old[:, 3] * (1 - t['op'])); new[new[:, 3] == 0] = 0
         else:
             c = np.broadcast_to(t['color'], old.shape) if colors is None else tmp[ys, xs]
+            if t['ink'] is not None: t['ink'][ys, xs] = c; t['ink'][ys, xs, 3] = np.rint(np.asarray(c)[..., 3] * t['op'])
             new = c if t['op'] >= 1 and colors is None else np.rint(core.over(old / 255., c / 255., t['op']) * 255).astype(np.uint8)
-        d[ys, xs] = new; t['mask'][ys, xs] = True; r = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1); q = t['r']; t['r'] = r if q is None else (min(q[0], r[0]), min(q[1], r[1]), max(q[2], r[2]), max(q[3], r[3])); s.touch(r)
+        if t['paint']: d[ys, xs] = new
+        t['mask'][ys, xs] = True; r = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1); q = t['r']; t['r'] = r if q is None else (min(q[0], r[0]), min(q[1], r[1]), max(q[2], r[2]), max(q[3], r[3])); s.touch(r)
     def reset_stroke(s):
         t = s.st
         if t['r']: x0, y0, x1, y1 = t['r']; s.data[t['uid']][y0:y1, x0:x1] = t['before'][y0:y1, x0:x1]; s.touch(t['r'])
         t['mask'][:] = False; t['r'] = None; t['path'] = []
+        for k in t['maps']: k['now'][:] = k['before']; s.mapflush[k['name']] = k['now']
     def dab(s, hits, size, shape, perfect=False, mirror=()):
         o = core.brush(size, shape)
         for h in hits:
@@ -325,9 +352,17 @@ class Session:
         if a is None or b is None or a.isl != b.isl or (a.isl >= 0 and max(abs(a.x - b.x), abs(a.y - b.y)) > 24): return [b] if b else []
         return [Hit(x, y, b.isl, b.tri, b.co) for x, y in core.line(a.x, a.y, b.x, b.y)[1:-1]] + [b]
     def end(s):
-        t = s.st; s.st = None
-        if t and t['r']:
-            x0, y0, x1, y1 = t['r']; q = np.s_[y0:y1, x0:x1]; s.undo_stack.append((t['uid'], t['r'], t['before'][q].copy(), s.data[t['uid']][q].copy(), number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); s.touch(t['r']); note(s)
+        t = s.st; maps = []
+        if t and t['r'] and t['maps']:
+            f = t['mask'].ravel(); ink = t['ink'].reshape(-1, 4)
+            for a, b in s.pads(): k = f[b]; f[a[k]] = True; ink[a[k]] = ink[b[k]]                 # padding of the painted pixels too
+            s.map_update((0, 0, s.W, s.H))
+            for k in t['maps']:
+                d = np.argwhere((k['now'] != k['before']).any(-1))
+                if len(d): (v0, u0), (v1, u1) = d.min(0), d.max(0) + 1; maps.append((k['name'], (int(u0), int(v0), int(u1), int(v1)), k['before'][v0:v1, u0:u1].copy(), k['now'][v0:v1, u0:u1].copy())); bpy.data.images[k['name']].pixel_painter.painted = True
+        s.st = None
+        if t and t['r'] and (t['paint'] or maps):
+            x0, y0, x1, y1 = t['r']; q = np.s_[y0:y1, x0:x1]; s.undo_stack.append((t['uid'], t['r'], t['before'][q].copy(), s.data[t['uid']][q].copy(), maps, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); s.touch(t['r']); note(s)
         s.flush(True)
     def _swap(s, a, b, k, n):
         while a and (n is None or a[-1][-1] == n):
@@ -340,7 +375,13 @@ class Session:
                 s.meta = [dict(q) for q in m]; s.meta_active = act; s.data = dict(data); b.append(e)
                 if s.img: s.restore(True); s.touch_all(); s.flush(True)
                 return True
-            if e[0] in s.data: x0, y0, x1, y1 = e[1]; s.data[e[0]][y0:y1, x0:x1] = e[k]; b.append(e); s.touch(e[1]); s.flush(True); return True
+            if e[0] in s.data:
+                x0, y0, x1, y1 = e[1]; s.data[e[0]][y0:y1, x0:x1] = e[k]; b.append(e)
+                for q in (e[4] if len(e) > 5 else ()):
+                    i = bpy.data.images.get(q[0]); a = s.maps.get(q[0])
+                    if a is None and i: a = s.maps[q[0]] = read(i)
+                    if a is not None and a.shape[0] >= q[1][3] and a.shape[1] >= q[1][2]: a[q[1][1]:q[1][3], q[1][0]:q[1][2]] = q[k]; s.mapflush[q[0]] = a
+                s.touch(e[1]); s.flush(True); return True
         return False
     def undo(s, n=None): return s._swap(s.undo_stack, s.redo_stack, 2, n)                       # n: only the entry of this history number
     def redo(s, n=None): return s._swap(s.redo_stack, s.undo_stack, 3, n)
@@ -409,4 +450,8 @@ class Session:
         else:
             for it in p.layers: s.drop_store(it); it.store = ''
         p.check = checksum(s.out)
+        for n in s.mapdirty:
+            i = bpy.data.images.get(n)
+            if i: i.pack()
+        s.mapdirty = set()
         if s.changed: im.pack(); s.changed = False

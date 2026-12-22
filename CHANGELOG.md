@@ -6,6 +6,17 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-22
+### Added
+- Roughness, Metallic and Emission sliders under Opacity: paint material properties together with the color, or without it
+- Missing roughness, metallic and emission textures are made and connected automatically
+- Save PNG can also save the painted maps
+- "Stop at panel edges" option (this is what "Stay on this piece" used to do)
+### Changed
+- "Stay on this piece" is now off by default
+### Fixed
+- "Stay on this piece" did not lock painting to the active object: strokes could cross to other objects, and clicking another object switched to it
+
 ## [0.4.1] - 2026-12-22
 ### Changed
 - The Stamp tool shows the stamp itself under the mouse instead of a white box, in the 3D View and the Image Editor. It follows the surface and shows exactly what a click will paint, including turn, flip, opacity and an active selection

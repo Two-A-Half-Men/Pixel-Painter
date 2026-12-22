@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.4.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.5.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.4.1.zip`](dist/pixel_painter-0.4.1.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.5.0.zip`](dist/pixel_painter-0.5.0.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -26,7 +26,8 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - Square and round brushes, 1 to 64 px, with opacity
 - Patterns: solid, checker, 12%, 25% and 75% dots, lines
 - Mirror painting on X, Y and Z
-- **Stay on this piece** keeps the brush from spilling onto unrelated parts of the texture
+- **Stay on this piece** locks painting to the active object; other objects are left alone even when a stroke runs over them
+- **Stop at panel edges** keeps the brush from spilling onto unrelated parts of the texture
 - **Lock transparency** repaints only pixels that already have color
 - **Thin corners** for clean 1 px outlines
 - Optional pixel grid drawn on the model
@@ -56,6 +57,14 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - Import PNG pictures (8-bit, up to 512 px)
 - Your stamps are plain PNG files in a personal folder, available in every .blend and kept when you update the add-on
 - Unfinished canvases are kept in the .blend when you save it
+
+### Roughness, metallic and emission
+- Sliders under Opacity, each with its own on/off box, for pencil, line, rectangle, ellipse, fill and stamp
+- Painted together with the color in one stroke and one undo step, or on their own with **Paint color too** off
+- Uses the textures your material already has, including packed ORM maps (green = roughness, blue = metallic); ambient occlusion is left alone
+- Makes missing textures by itself, starting from the material's current values, so nothing changes until you paint
+- Emission glows in the brush color; 0 removes glow
+- Save PNG can save the painted maps next to the color texture
 
 ### Colors
 - Main and second color on the left and right mouse buttons
@@ -100,6 +109,7 @@ On palette swatches: click sets the main color, Shift+click the second, Ctrl+cli
 ## Good to know
 
 - The PNG on disk only changes when you press Save PNG.
+- Roughness, metallic and emission are not split into layers; they show in Material Preview and Rendered, not in Flat View.
 - Pieces that share UV space change together. Pixel Unwrap gives each its own space.
 - Snapping UVs can shift paint by up to half a pixel.
 - A model without a color texture blocks the brush.

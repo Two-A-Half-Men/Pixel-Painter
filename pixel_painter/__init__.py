@@ -6,7 +6,7 @@ from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, unwrap, session, stamps
+from . import core, unwrap, session, stamps, maps
 from .session import Session, Hit, canvas_node
 
 TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
@@ -106,13 +106,17 @@ class PP_Layer(bpy.types.PropertyGroup):
     uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
     visible: BoolProperty(default=True, update=refresh, description='Show this layer'); opacity: FloatProperty(default=1, min=0, max=1, subtype='FACTOR', update=refresh)
     mode: EnumProperty(items=[('NORMAL', 'Normal', ''), ('MULTIPLY', 'Multiply', 'Good for shadows'), ('SCREEN', 'Screen', 'Good for glow'), ('ADD', 'Add', ''), ('OVERLAY', 'Overlay', '')], update=refresh)
-class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty()
+class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty(); painted: BoolProperty()
 class PP_Scene(bpy.types.PropertyGroup):
     tool: EnumProperty(items=TOOLS); last: StringProperty(default='PENCIL')
     main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
     size: IntProperty(name='Size', default=1, min=1, max=64); shape: EnumProperty(items=[('SQUARE', 'Square', ''), ('ROUND', 'Round', '')]); opacity: FloatProperty(name='Opacity', default=1, min=.01, max=1, subtype='FACTOR')
     pattern: EnumProperty(name='Pattern', items=[('SOLID', 'Solid', ''), ('CHECKER', 'Checker 50%', ''), ('LIGHT', 'Dots 25%', ''), ('SPARSE', 'Dots 12%', ''), ('HEAVY', 'Dots 75%', ''), ('LINES', 'Lines', '')])
-    perfect: BoolProperty(name='Thin corners', default=False, description='For clean outlines: skips the corner pixel where a 1 px line turns. Leave off to paint every pixel you touch'); filled: BoolProperty(name='Filled', default=False); lock_alpha: BoolProperty(name='Lock transparency', description='Only repaint pixels that already have color'); inside: BoolProperty(name='Stay on this piece', default=True, description='Keep the brush from spilling onto unrelated pieces of the texture')
+    perfect: BoolProperty(name='Thin corners', default=False, description='For clean outlines: skips the corner pixel where a 1 px line turns. Leave off to paint every pixel you touch'); filled: BoolProperty(name='Filled', default=False); lock_alpha: BoolProperty(name='Lock transparency', description='Only repaint pixels that already have color'); stay: BoolProperty(name='Stay on this piece', default=False, description='Lock painting to the active object. Other objects are left alone, also when a stroke runs over them', update=lambda s, c: redraw()); inside: BoolProperty(name='Stop at panel edges', default=True, description='Keep the brush from spilling onto unrelated parts of the texture')
+    use_color: BoolProperty(name='Color', default=True, description='Paint the color. Turn off to change only roughness, metallic or emission')
+    use_rough: BoolProperty(name='Paint roughness', description='Also paint roughness into the material'); rough: FloatProperty(name='Roughness', default=.5, min=0, max=1, subtype='FACTOR', description='0 is mirror smooth, 1 is fully matte')
+    use_metal: BoolProperty(name='Paint metallic', description='Also paint metallic into the material'); metal: FloatProperty(name='Metallic', default=0, min=0, max=1, subtype='FACTOR', description='0 is paint, plastic or rust, 1 is bare metal')
+    use_emit: BoolProperty(name='Paint emission', description='Also paint glow into the material, in the brush color'); emit: FloatProperty(name='Emission', default=1, min=0, max=1, subtype='FACTOR', description='How strongly the brush color glows. 0 removes glow')
     mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
     ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color)
@@ -153,7 +157,9 @@ class PP_OT_stroke(bpy.types.Operator):
             h = hit_3d(self.s, self.region, self.rv, xy, self.inv)
             if h: h.s, h.ob = self.s, self.ob
             return h
-        ob, M, o, d = see(self.c, self.region, self.rv, xy); s = self.part(ob) if ob else None
+        ob, M, o, d = see(self.c, self.region, self.rv, xy)
+        if ob is not None and self.p.stay and self.t != 'PICK' and ob != self.ob: return None
+        s = self.part(ob) if ob else None
         if s is None: return None
         s.use(ob, False); I = M.inverted_safe(); h = s.ray(I @ o, I.to_3x3() @ d, culling())
         if h: h.s, h.ob = s, ob
@@ -166,8 +172,18 @@ class PP_OT_stroke(bpy.types.Operator):
             s = attach(img, ob, n)
             if self.t != 'PICK' and s.st is None:
                 s.sel = None
-                if not s.begin(*self.how): s = None; self.report({'WARNING'}, 'The layer on %s is locked or hidden' % ob.name)
+                extra = self.extra(ob, s)
+                if not self.color and not extra: s = None
+                elif not s.begin(*self.how, self.color, extra): s = None; self.report({'WARNING'}, 'The layer on %s is locked or hidden' % ob.name)
         self.parts[ob.name] = s; return s
+    def extra(self, ob, s):
+        """roughness, metallic and emission textures of this object, made when they are missing"""
+        if not self.want: return []
+        m = next((k.material for k in ob.material_slots if (n := canvas_node(k.material)) and n.image == s.img), None) if ob else None
+        if m is None: L, bad = [], ['Roughness, metallic and emission need the texture of the active object']
+        else: L, bad = maps.targets(m, canvas_node(m), self.want)
+        if bad and not self.told: self.told = True; self.report({'WARNING'}, bad[0])
+        return L
     def sessions(self):
         out = [self.s]
         for s in self.parts.values():
@@ -195,20 +211,21 @@ class PP_OT_stroke(bpy.types.Operator):
     def under(self, c, xy):
         """make the mesh under the mouse the active one. Returns why it cannot be painted, if so"""
         ob = see(c, c.region, c.region_data, xy)[0]
-        if ob is None: return
+        if ob is None or ob == c.active_object and problem(canvas_of(ob)[1]) is None: return
+        a = c.active_object
+        if P(c).stay and a is not None and a.type == 'MESH' and problem(canvas_of(a)[1]) is None: self.report({'INFO'}, 'Locked to %s. Turn off "Stay on this piece" to paint other objects' % a.name); return
         m = problem(canvas_of(ob)[1])
         if m: return '%s: %s' % (ob.name, m)
-        if ob == c.active_object: return
         if c.view_layer.objects.get(ob.name) != ob: return '%s: part of a collection instance, paint the original' % ob.name
         for k in c.selected_objects: k.select_set(False)
         ob.select_set(True); c.view_layer.objects.active = ob
     def invoke(self, c, e):
-        if c.area.type == 'VIEW_3D':
+        if c.area.type == 'VIEW_3D' and not (self.pick and P(c).stay):
             m = self.under(c, (e.mouse_region_x, e.mouse_region_y))
             if m: self.report({'WARNING'}, m); return {'CANCELLED'}
         s, msg = ensure(c)
         if s is None: self.report({'WARNING'}, msg); return {'CANCELLED'}
-        p = P(c); t = 'PICK' if self.pick else p.tool; self.t = t; self.btn = e.type; self.c = c; self.s = s; self.p = p; self.region = c.region; self.two_d = c.area.type == 'IMAGE_EDITOR'; self.ob = None if self.two_d else s.ob; self.rv = c.region_data; self.inv = s.ob.matrix_world.inverted_safe() if s.ob else None; xy = (e.mouse_region_x, e.mouse_region_y); self.multi = False; self.parts = {self.ob.name: s} if self.ob else {}; h = self.find(xy); self.start = self.last = xy; self.h0 = self.prev = h
+        p = P(c); t = 'PICK' if self.pick else p.tool; self.t = t; self.btn = e.type; self.c = c; self.s = s; self.p = p; self.region = c.region; self.two_d = c.area.type == 'IMAGE_EDITOR'; self.ob = None if self.two_d else s.ob; self.rv = c.region_data; self.inv = s.ob.matrix_world.inverted_safe() if s.ob else None; xy = (e.mouse_region_x, e.mouse_region_y); self.parts = {self.ob.name: s} if self.ob else {}; self.multi = not self.two_d and self.ob is not None and (t == 'PICK' or p.stay); h = self.find(xy); self.multi = False; self.start = self.last = xy; self.h0 = self.prev = h
         if t == 'SELECT':
             if h is None: return {'CANCELLED'}
             self.sel(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
@@ -218,7 +235,11 @@ class PP_OT_stroke(bpy.types.Operator):
         if s.sel is not None and h and not (0 <= h.x < s.W and 0 <= h.y < s.H and s.sel[h.y, h.x]): s.sel = None; self.report({'INFO'}, 'Selection cleared')     # a click outside the box always paints
         col = rgb8(p.second if self.second else p.main) + [255]
         self.how = (col, t == 'ERASER', p.opacity, p.pattern if t != 'STAMP' else 'SOLID', p.lock_alpha, (-1 if self.second else 1) if t == 'SHADE' else 0, pal_array(p), p.inside)
-        if not s.begin(*self.how): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
+        self.want = {k: getattr(p, k) for k, _, _ in maps.KINDS if getattr(p, 'use_' + k)} if t not in {'ERASER', 'SHADE'} else {}; self.told = False; color = p.use_color or t in {'ERASER', 'SHADE'}
+        if not color and not self.want: self.report({'WARNING'}, 'Nothing to paint: turn on Color, Roughness, Metallic or Emission'); return {'CANCELLED'}
+        self.color = color; extra = self.extra(self.ob or (active_canvas(c)[0] if active_canvas(c)[2] == s.img else None), s)
+        if not color and not extra: return {'CANCELLED'}
+        if not s.begin(*self.how, color, extra): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
         self.mir = tuple(i for i, m in enumerate((p.mx, p.my, p.mz)) if m and not (self.two_d and i == 2))
         if t == 'FILL':
             if 0 <= h.x < s.W and 0 <= h.y < s.H:
@@ -227,7 +248,7 @@ class PP_OT_stroke(bpy.types.Operator):
                     q = s.mirrored(h, ax)
                     if q: s.fill(q, p.fill, p.tol)
             return self.done(c)
-        self.multi = not self.two_d and s.sel is None and t in {'PENCIL', 'ERASER', 'SHADE', 'LINE'}                  # with a selection the stroke stays in it
+        self.multi = not self.two_d and (s.sel is None or p.stay) and t in {'PENCIL', 'ERASER', 'SHADE', 'LINE'}                  # with a selection the stroke stays in it
         self.apply(xy, h, True); s.flush(); c.area.tag_redraw(); self.timer = c.window_manager.event_timer_add(.03, window=c.window); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
     def do_pick(self, h):
         s = h.s if h and h.s else self.s
@@ -622,7 +643,7 @@ def carry(ob, canvas, old, W, H, layers, active):
         if im.source == 'TILED' or im.is_float or not im.size[0]: bad += 1; continue
         w2, h2 = max(1, round(W * im.size[0] / w)), max(1, round(H * im.size[1] / h))
         if max(w2, h2) > 8192: bad += 1; continue
-        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); new[im] = k
+        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixel_painter.painted = im.pixel_painter.painted; new[im] = k
     k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
     if len(layers) > 1 or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
         p = k.pixel_painter
@@ -640,7 +661,15 @@ def carry(ob, canvas, old, W, H, layers, active):
 
 class PP_OT_save(bpy.types.Operator, ExportHelper):
     """Write the finished texture to a PNG. Shift+click to choose a different file"""
-    bl_idname = 'pixel_painter.save_png'; bl_label = 'Save PNG'; filename_ext = '.png'; filter_glob: StringProperty(default='*.png', options={'HIDDEN'})
+    bl_idname = 'pixel_painter.save_png'; bl_label = 'Save PNG'; filename_ext = '.png'; filter_glob: StringProperty(default='*.png', options={'HIDDEN'}); others: BoolProperty(name='Also save the painted maps', default=True, description='Roughness, metallic and emission textures that you painted, into the same folder')
+    def painted(self, s): return [i for i in maps.used_by(s.ob, s.img, canvas_node) if i.pixel_painter.painted] if s and s.img and s.ob else []
+    def draw(self, c):
+        L = self.painted(session.S)
+        if L:
+            b = self.layout.box(); b.prop(self, 'others')
+            for i in L: b.label(text=self.file(i))
+    @staticmethod
+    def file(i): return bpy.path.clean_name(os.path.splitext(i.name)[0]) + '.png'
     def invoke(self, c, e):
         s, m = ensure(c)
         if s is None: self.report({'WARNING'}, m); return {'CANCELLED'}
@@ -653,13 +682,19 @@ class PP_OT_save(bpy.types.Operator, ExportHelper):
         s.flush(True)
         try: write_png(self.filepath, s.out)
         except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
-        s.img.pixel_painter.export_path = self.filepath; s.unsaved = False; self.report({'INFO'}, 'Saved ' + os.path.basename(self.filepath)); return {'FINISHED'}
-def write_png(path, a):
+        s.img.pixel_painter.export_path = self.filepath; s.unsaved = False; done = [os.path.basename(self.filepath)]
+        for i in self.painted(s) if self.others else ():
+            f = os.path.join(os.path.dirname(self.filepath), self.file(i))
+            if os.path.normcase(f) == os.path.normcase(self.filepath): continue
+            try: write_png(f, session.read(i), i.colorspace_settings.name == 'sRGB'); done.append(os.path.basename(f))
+            except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
+        self.report({'INFO'}, 'Saved ' + ', '.join(done)); return {'FINISHED'}
+def write_png(path, a, srgb=True):
     """exact pixels, no color conversion"""
     import zlib, struct
     ch = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff); opaque = bool((a[..., 3] == 255).all()); q = a[::-1, :, :3 if opaque else 4]; H, W = q.shape[:2]; raw = np.concatenate([np.zeros((H, 1), np.uint8), q.reshape(H, -1)], 1).tobytes()
     tmp = path + '.tmp'
-    with open(tmp, 'wb') as f: f.write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2 if opaque else 6, 0, 0, 0)) + ch(b'sRGB', b'\0') + ch(b'IDAT', zlib.compress(raw, 9)) + ch(b'IEND', b''))
+    with open(tmp, 'wb') as f: f.write(b'\x89PNG\r\n\x1a\n' + ch(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2 if opaque else 6, 0, 0, 0)) + (ch(b'sRGB', b'\0') if srgb else b'') + ch(b'IDAT', zlib.compress(raw, 9)) + ch(b'IEND', b''))
     try: os.replace(tmp, path)
     except OSError:
         os.remove(tmp); raise
@@ -716,7 +751,7 @@ def cursor(c, tool, xy):
         if a_ is not None and any(k.st for k in session.POOL.values()): return                    # already being placed
         if a.type == 'VIEW_3D':
             ob, M, o, d = see(c, r, c.region_data, m)
-            if ob is None: return
+            if ob is None or p.stay and ob != c.active_object: return
             node, img = canvas_of(ob); s = session.POOL.get(img.name) if img else None; g = s and s.geos.get(ob.name)
             if g is None:
                 if img and problem(img) is None and max(img.size) <= 1024: WAKE[:] = [ob.name]; bpy.app.timers.is_registered(wake) or bpy.app.timers.register(wake, first_interval=.05)
@@ -828,6 +863,11 @@ def ui_brush(self, c):
     l.label(text='%s  (%s)' % (next(t[1] for t in TOOLS if t[0] == p.tool), KEYS[p.tool])); q = l.column(align=True); t = p.tool
     if t in {'PENCIL', 'ERASER', 'LINE', 'RECT', 'ELLIPSE', 'SHADE'}: r = q.row(align=True); r.prop(p, 'size'); r.prop(p, 'shape', text='')
     if t not in {'PICK', 'SELECT', 'SHADE'}: q.prop(p, 'opacity')
+    if t not in {'PICK', 'SELECT', 'SHADE', 'ERASER'} and stamps.canvas_here(c) is None:
+        for k, n, _ in maps.KINDS: r = q.row(align=True); r.prop(p, 'use_' + k, text=''); r = r.row(align=True); r.active = getattr(p, 'use_' + k); r.prop(p, k)
+        if any(getattr(p, 'use_' + k) for k, _, _ in maps.KINDS):
+            q.prop(p, 'use_color', text='Paint color too')
+            if c.area.type == 'VIEW_3D' and c.space_data.shading.type == 'SOLID': q.label(text='Shows in Material Preview', icon='INFO')
     if t not in {'PICK', 'SELECT', 'STAMP'}: q.prop(p, 'pattern', text='')
     if t == 'PENCIL': l.prop(p, 'perfect')
     if t in {'RECT', 'ELLIPSE'}: l.prop(p, 'filled')
@@ -838,7 +878,7 @@ def ui_brush(self, c):
         r = l.row(align=True)
         for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixel_painter.clip', text=n).do = d
         q = l.row(); q.scale_y = 1.2; q.enabled = bool(session.S and session.S.sel is not None); q.operator('pixel_painter.stamp_select', icon='IMAGE_DATA')
-    r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
+    r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'stay'); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
 def ui_color(self, c):
     l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
     for i, k in enumerate(p.palette): g.operator('pixel_painter.swatch', text='', icon_value=icon(k.color), emboss=False).i = i
@@ -879,6 +919,9 @@ def follow(again):
             if s.img: s.restore()
         sync(bpy.context, again)
         for s in session.POOL.values():
+            for n, a_ in s.maps.items():
+                i = bpy.data.images.get(n)
+                if i and tuple(i.size) == (a_.shape[1], a_.shape[0]) and not np.array_equal(session.read(i), a_): s.mapflush[n] = a_
             if s.img: s.restore(); s.remember(); k = s.unsaved; s.touch_all(); s.flush(True); s.unsaved = k
         if session.S and session.S.img is None: session.S = None
         redraw()
