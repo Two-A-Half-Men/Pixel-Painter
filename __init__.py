@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pixel Painter - paint pixel art textures directly on low-poly models."""
-import bpy, blf, json, os, re, time, traceback, numpy as np, gpu
+import bpy, blf, json, math, os, re, time, traceback, numpy as np, gpu
 from bpy.props import *
 from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, unwrap, session, stamps, maps, symmetry
+from . import core, unwrap, seams, session, stamps, maps, symmetry
 from .session import Session, Hit, canvas_node
 
 def version():
@@ -696,7 +696,7 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
             n = {}
             for p in me.polygons:
                 for k in p.edge_keys: n[k] = n.get(k, 0) + 1
-            if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first (Edit Mode, select edges, Edge > Mark Seam)'); return {'CANCELLED'}
+            if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first: click Auto Seams, or use Edge > Mark Seam in Edit Mode'); return {'CANCELLED'}
         s, m = ensure(c)
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
         s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
@@ -713,6 +713,32 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle]); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
+class PP_OT_seams(UVOp, bpy.types.Operator):
+    """Mark good seams for round and odd shapes: few cuts, kept away from the front, the same on both sides. In Edit Mode only the selected faces are used"""
+    bl_idname = 'pixel_painter.auto_seams'; bl_label = 'Auto Seams'
+    goal: EnumProperty(name='Aim for', default='BALANCED', items=[('EVEN', 'Even pixels', 'More cuts, pixels stay closest to the same size'), ('BALANCED', 'Balanced', 'Few cuts and little stretching. Good for most models'), ('LONG', 'Long lines', 'As few cuts as possible. Pixels stretch and shrink more')])
+    front: BoolProperty(name='Keep the front clean', default=True, description='Put cuts on the sides and back where possible. The front is the side you see with numpad 1')
+    corners: BoolProperty(name='Cut sharp corners', default=False, description='Always cut where faces meet at 80 degrees or more, like the corners of a box')
+    keep: BoolProperty(name='Keep my seams', default=False, description='Seams you marked yourself stay, and new ones are added to them')
+    def invoke(self, c, e): return c.window_manager.invoke_props_dialog(self, width=320)
+    def draw(self, c):
+        l = self.layout; l.use_property_split = True; l.prop(self, 'goal'); l.prop(self, 'front'); l.prop(self, 'corners'); l.prop(self, 'keep'); b = l.box()
+        if c.mode == 'EDIT_MESH': b.label(text='Only the selected faces.')
+        b.label(text='Only marks seams. Your painting stays as it is.'); b.label(text='Then use Pixel Unwrap with Pieces: My seams.')
+    def run(self, c, ed):
+        ob = c.active_object; me = ob.data; n = len(me.polygons); only = None
+        if not n: self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
+        if ed:
+            only = np.empty(n, bool); me.polygons.foreach_get('select', only)
+            if not only.any(): self.report({'WARNING'}, 'Select some faces first'); return {'CANCELLED'}
+        k = int(only.sum()) if ed else n
+        if k > 20000: self.report({'ERROR'}, 'Too many faces (%d). Auto Seams works up to 20000; select a part in Edit Mode' % k); return {'CANCELLED'}
+        c.window.cursor_set('WAIT') if c.window else None
+        try: P, cut = seams.auto(ob, {'EVEN': 1.07, 'BALANCED': 1.15, 'LONG': 1.5}[self.goal], only, self.keep, self.front, math.radians(80) if self.corners else math.pi)
+        finally: c.window.cursor_set('DEFAULT') if c.window else None
+        try: c.window_manager.operator_properties_last('pixel_painter.unwrap').how = 'SEAMS'       # the next Pixel Unwrap uses them
+        except Exception: pass
+        redraw(); self.report({'INFO'}, '%d pieces. Next: Pixel Unwrap with Pieces set to My seams' % len(P)); return {'FINISHED'}
 class PP_OT_flow(UVOp, bpy.types.Operator):
     """Make pixels run straight across dents and folds. Bent areas become one connected piece on the texture, flat pieces stay as they are. In Edit Mode only the selected faces are used"""
     bl_idname = 'pixel_painter.line_up'; bl_label = 'Line Up Pixels'
@@ -1087,7 +1113,7 @@ def ui_main(self, c):
     r = l.row(align=True); r.operator('pixel_painter.setup', icon='MOD_UVPROJECT'); r.operator('pixel_painter.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
     r = l.row(align=True); r.operator('pixel_painter.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
 def ui_uv(self, c):
-    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV'); l.operator('pixel_painter.line_up', icon='MOD_LATTICE')
+    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV'); r = l.row(align=True); r.operator('pixel_painter.auto_seams', icon='EDGESEL'); r.operator('pixel_painter.line_up', icon='MOD_LATTICE')
     if s and s.grid_share is not None and s.ob and s.ob == c.active_object: l.label(text='%d%% of UV corners on the grid' % (s.grid_share * 100), icon='CHECKMARK' if s.grid_share > .995 else 'INFO')
     if c.area.type == 'IMAGE_EDITOR' and c.mode == 'EDIT_MESH': l.prop(c.space_data.uv_editor, 'pixel_round_mode', text='While moving UVs')
 def ui_brush(self, c):
@@ -1183,7 +1209,7 @@ def keeper():
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def first(): default_palette()
 
-CLASSES = [PP_Color, PP_Ref, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PP_Color, PP_Ref, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_seams, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():

@@ -6,6 +6,13 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-22
+### Added
+- Auto Seams: one click marks good seams on round and odd shapes. Few cuts, kept away from the front, and the same on both sides of a symmetric model. Choose Even pixels, Balanced or Long lines; optionally cut sharp corners or keep the seams you marked. In Edit Mode it only uses the selected faces
+### Fixed
+- Pixel Unwrap with My seams also changed the UVs of other selected objects
+- Vertex and edge selections were lost after unwrapping with My seams
+
 ## [0.9.5] - 2026-12-22
 ### Added
 - Pixel Unwrap with My seams: a Middle setting. *Between two pixels* puts the center line of a symmetric model exactly on a grid line, *Through a pixel* puts one column of pixels on it

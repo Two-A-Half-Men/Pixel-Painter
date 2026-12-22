@@ -185,14 +185,25 @@ def center(me, mir, fs, ls, q, snap, half, L, vi, X):
     if snap: k = np.maximum(np.floor(s + .5), 1) / np.maximum(s, 1e-6); q = q * k; m *= k[ax]
     d = (half - m) % 1; d = 0 if min(d, 1 - d) < 1e-3 else d; q[:, ax] += d; return q, np.maximum(np.ceil(q.max(0) - 1e-3), 1)
 
+def blender_unwrap(ob):
+    """Blender's own unwrap of the whole object along its seams. Other selected objects are left alone"""
+    me = ob.data; sel = np.empty(len(me.polygons), bool); me.polygons.foreach_get('select', sel); hid = np.empty(len(me.polygons), bool); me.polygons.foreach_get('hide', hid)
+    if not me.uv_layers.active: me.uv_layers.new(name='UVMap')
+    ts = bpy.context.tool_settings; keep = tuple(ts.mesh_select_mode); vl = bpy.context.view_layer; others = [o for o in vl.objects if o != ob and o.select_get()]; mine = ob.select_get(); picks = []
+    for k in (me.vertices, me.edges): a = np.empty(len(k), bool); k.foreach_get('select', a); picks.append(a)
+    for o in others: o.select_set(False)
+    try:
+        ob.select_set(True); bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.reveal(select=False); ts.mesh_select_mode = (False, False, True); bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.uv.unwrap(method='ANGLE_BASED', fill_holes=True, correct_aspect=False, margin=.01); bpy.ops.mesh.select_all(action='DESELECT')
+    finally:
+        ts.mesh_select_mode = keep; bpy.ops.object.mode_set(mode='OBJECT'); ob.select_set(mine)
+        for o in others: o.select_set(True)
+    me.polygons.foreach_set('hide', hid); me.polygons.foreach_set('select', sel)
+    for k, a in zip((me.vertices, me.edges), picks): k.foreach_set('select', a)
+
 def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0.):
     """Blender's unwrap along the marked seams, then every piece is straightened, scaled to the density and packed on whole texels.
     mir: from mirror(). The middle of the model then runs between two texels (half = 0) or through the middle of one (half = .5), and both sides get mirrored pieces"""
-    me = ob.data; sel = np.empty(len(me.polygons), bool); me.polygons.foreach_get('select', sel); hid = np.empty(len(me.polygons), bool); me.polygons.foreach_get('hide', hid); old = get_uv(me) if me.uv_layers.active else None
-    if not me.uv_layers.active: me.uv_layers.new(name='UVMap')
-    ts = bpy.context.tool_settings; keep = tuple(ts.mesh_select_mode)
-    bpy.ops.object.mode_set(mode='EDIT'); bpy.ops.mesh.reveal(select=False); ts.mesh_select_mode = (False, False, True); bpy.ops.mesh.select_all(action='SELECT'); bpy.ops.uv.unwrap(method='ANGLE_BASED', fill_holes=True, correct_aspect=False, margin=.01); bpy.ops.mesh.select_all(action='DESELECT'); ts.mesh_select_mode = keep; bpy.ops.object.mode_set(mode='OBJECT')
-    me.polygons.foreach_set('hide', hid); me.polygons.foreach_set('select', sel); M = ob.matrix_world; uv = get_uv(me).reshape(-1, 2).astype(float); pt = points(me, uv * 4096); isl = pieces(me, pt); L = [np.arange(p.loop_start, p.loop_start + p.loop_total) for p in me.polygons]; vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); co = np.array([M @ v.co for v in me.vertices]); charts = []; X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]) if mir else None
+    me = ob.data; old = get_uv(me) if me.uv_layers.active else None; blender_unwrap(ob); M = ob.matrix_world; uv = get_uv(me).reshape(-1, 2).astype(float); pt = points(me, uv * 4096); isl = pieces(me, pt); L = [np.arange(p.loop_start, p.loop_start + p.loop_total) for p in me.polygons]; vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); co = np.array([M @ v.co for v in me.vertices]); charts = []; X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]) if mir else None
     for k in np.unique(isl):
         fs = np.flatnonzero(isl == k); ls = np.concatenate([L[f] for f in fs]); wa = sum(float(np.linalg.norm(sum(np.cross(co[vi[l[i]]] - co[vi[l[0]]], co[vi[l[i + 1]]] - co[vi[l[0]]]) for i in range(1, len(l) - 1)))) / 2 for f in fs for l in (L[f],)); ua = sum(abs(area(uv[L[f]])) for f in fs); q = uv[ls] * math.sqrt(wa / ua if ua > 1e-12 else 0) * density
         e = np.concatenate([np.roll(uv[L[f]], -1, 0) - uv[L[f]] for f in fs]); w = np.hypot(e[:, 0], e[:, 1]); a4 = 4 * np.arctan2(e[:, 1], e[:, 0]); t = -math.atan2((w * w * np.sin(a4)).sum(), (w * w * np.cos(a4)).sum()) / 4; c, s = math.cos(t), math.sin(t); q = q @ np.array(((c, s), (-s, c)))        # most edges end up level or upright
