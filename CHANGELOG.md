@@ -6,6 +6,15 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-22
+### Added
+- Pixel Unwrap and Quick Setup: Exact size, where every pixel has exactly the pixels per meter you type
+- Pixel Unwrap remembers the number you typed and shows the current pixel size
+### Fixed
+- Small changes to pixels per meter were ignored for pieces that already had about that size
+- Raising the flat angle joins pieces again that an earlier unwrap had split
+- A texture renamed right after it was first painted on could lose its layers
+
 ## [0.9.3] - 2026-12-22
 ### Fixed
 - Textures that came from a file without transparency lost hidden or erased areas when the .blend was saved, which added an extra "Edited outside" layer on reopening

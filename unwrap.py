@@ -4,8 +4,9 @@ import bpy, bmesh, math, numpy as np
 from mathutils import Vector
 from . import core
 
-def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None):
-    """like: (w, h) of the painted texture. Pieces then keep their old outline, direction and pixel size, so the painting survives exactly"""
+def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None, reuse=True):
+    """like: (w, h) of the painted texture. Pieces then keep their old direction and, with reuse, their outline and pixel size, so the painting survives exactly.
+    snap: stretch pieces to whole texels. Without it every piece has exactly the density, also when it is slightly bent"""
     bm = bmesh.new(); bm.from_mesh(ob.data); bm.faces.ensure_lookup_table(); M = ob.matrix_world; N = M.to_3x3().inverted_safe().transposed()
     uvl = bm.loops.layers.uv.active or bm.loops.layers.uv.new('UVMap'); nor = [(N @ f.normal).normalized() if f.normal.length else Vector((0, 0, 1)) for f in bm.faces]; seen = set(); charts = []; lim = math.cos(math.radians(angle))
     old = {l: l[uvl].uv.copy() for f in bm.faces for l in f.loops} if like else None
@@ -15,17 +16,23 @@ def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None)
         while st:
             for e in st.pop().edges:
                 if len(e.link_faces) != 2 or e.seam: continue
-                if like and torn(e, uvl, like): continue
+                if like and reuse and torn(e, uvl, like): continue
                 for o in e.link_faces:
                     if o.index not in seen and nor[o.index].dot(nor[f.index]) >= lim: seen.add(o.index); g.append(o); st.append(o)
         n = nor[f.index]; z = Vector((0, 0, 1)); u = z.cross(n).normalized() if abs(n.z) < .9 else Vector((1, 0, 0)); v = n.cross(u).normalized(); u = v.cross(n).normalized()
         if like: u, v = old_axes(max(g, key=lambda k: k.calc_area()), old, M, n, u, v)
-        ls = [l for q in g for l in q.loops]; P = np.array([(u.dot(M @ l.vert.co), v.dot(M @ l.vert.co)) for l in ls]) * density; P -= P.min(0); s = P.max(0); want = s
-        if like:
+        ls = [l for q in g for l in q.loops]; P = np.array([(u.dot(M @ l.vert.co), v.dot(M @ l.vert.co)) for l in ls]) * density
+        if not snap:                                                                            # bent faces look shorter from the front: make up for it
+            k = 0; flat = 0.
+            for q in g: X = P[k:k + len(q.loops)]; k += len(q.loops); flat += abs(area(X))
+            real = sum(world_area(q, M) for q in g) * density * density
+            if flat > 1e-9: P *= math.sqrt(real / flat)
+        P -= P.min(0); s = P.max(0); want = s
+        if like and reuse:
             O = np.array([old[l] for l in ls]) * like; near = (np.abs(O - np.rint(O)) < .02).mean(0) >= .5; O -= np.where(near, np.floor(O.min(0) + 1e-3), O.min(0)); o = O.max(0)
             if (np.abs(o - s) <= .2 * s + .6).all(): P = O; s = want = o                       # same size as before: reuse the old outline as it was
         r = np.maximum(np.round(want), 1) if snap else np.maximum(np.ceil(s - 1e-4), 1)
-        if like and P is O: r = np.where(near, np.ceil(s - 1e-3), r); P *= np.where(near, 1, r / np.maximum(s, 1e-6))      # already lined up: do not stretch it for a bent corner
+        if like and reuse and P is O: r = np.where(near, np.ceil(s - 1e-3), r); P *= np.where(near, 1, r / np.maximum(s, 1e-6))      # already lined up: do not stretch it for a bent corner
         elif snap: P *= r / np.maximum(s, 1e-6)
         charts.append((ls, P, (int(r[0]), int(r[1]))))
     res = core.pack([c[2] for c in charts], pad, size=size)
@@ -35,6 +42,8 @@ def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None)
         for l, p in zip(ls, P): l[uvl].uv = ((p[0] + x) / W, (p[1] + y) / H)
     bm.to_mesh(ob.data); bm.free(); ob.data.update(); return W, H, len(charts)
 
+def world_area(f, M):
+    v = [M @ l.vert.co for l in f.loops]; return sum(((v[i] - v[0]).cross(v[i + 1] - v[0]) for i in range(1, len(v) - 1)), Vector()).length / 2
 def torn(e, uvl, like):
     a, b = e.link_loops[0], e.link_loops[1]; p = {a.vert: a[uvl].uv, a.link_loop_next.vert: a.link_loop_next[uvl].uv}; q = {b.vert: b[uvl].uv, b.link_loop_next.vert: b.link_loop_next[uvl].uv}
     return any(abs(p[k].x - q[k].x) * like[0] > .05 or abs(p[k].y - q[k].y) * like[1] > .05 for k in p if k in q)
@@ -116,7 +125,7 @@ def snap(me, W, H, whole=False, only=None):
             k = np.unique(np.concatenate([pt[loops[i]] for i in bad])); new[k] = q[k]; stuck[k] = True
     set_uv(me, new[pt] / (W, H)); return int((stuck & (np.abs(q - np.rint(q)).max(1) > .02)).sum())
 
-def seam_unwrap(ob, density, pad=2, size=None):
+def seam_unwrap(ob, density, pad=2, size=None, snap=True):
     """Blender's unwrap along the marked seams, then every piece is straightened, scaled to the density and packed on whole texels"""
     me = ob.data; sel = np.empty(len(me.polygons), bool); me.polygons.foreach_get('select', sel); hid = np.empty(len(me.polygons), bool); me.polygons.foreach_get('hide', hid); old = get_uv(me) if me.uv_layers.active else None
     if not me.uv_layers.active: me.uv_layers.new(name='UVMap')
@@ -126,7 +135,7 @@ def seam_unwrap(ob, density, pad=2, size=None):
     for k in np.unique(isl):
         fs = np.flatnonzero(isl == k); ls = np.concatenate([L[f] for f in fs]); wa = sum(float(np.linalg.norm(sum(np.cross(co[vi[l[i]]] - co[vi[l[0]]], co[vi[l[i + 1]]] - co[vi[l[0]]]) for i in range(1, len(l) - 1)))) / 2 for f in fs for l in (L[f],)); ua = sum(abs(area(uv[L[f]])) for f in fs); q = uv[ls] * math.sqrt(wa / ua if ua > 1e-12 else 0) * density
         e = np.concatenate([np.roll(uv[L[f]], -1, 0) - uv[L[f]] for f in fs]); w = np.hypot(e[:, 0], e[:, 1]); a4 = 4 * np.arctan2(e[:, 1], e[:, 0]); t = -math.atan2((w * w * np.sin(a4)).sum(), (w * w * np.cos(a4)).sum()) / 4; c, s = math.cos(t), math.sin(t); q = q @ np.array(((c, s), (-s, c)))        # most edges end up level or upright
-        q -= q.min(0); s = q.max(0); r = np.maximum(np.floor(s + .5), 1); q *= r / np.maximum(s, 1e-6); charts.append((ls, q, (int(r[0]), int(r[1]))))
+        q -= q.min(0); s = q.max(0); r = np.maximum(np.floor(s + .5) if snap else np.ceil(s - 1e-4), 1); q *= r / np.maximum(s, 1e-6) if snap else 1; charts.append((ls, q, (int(r[0]), int(r[1]))))
     res = core.pack([c[2] for c in charts], pad, size=size)
     if not res:
         if old is not None: set_uv(me, old)

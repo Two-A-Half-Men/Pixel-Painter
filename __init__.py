@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pixel Painter - paint pixel art textures directly on low-poly models."""
-import bpy, blf, os, re, time, traceback, numpy as np, gpu
+import bpy, blf, json, os, re, time, traceback, numpy as np, gpu
 from bpy.props import *
 from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
@@ -558,6 +558,7 @@ class PP_OT_layer(Base, bpy.types.Operator):
 class PP_OT_setup(bpy.types.Operator):
     """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object"""
     bl_idname = 'pixel_painter.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
+    fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); uvs: BoolProperty(name='Make new pixel-aligned UVs', default=True); angle: FloatProperty(name='Flat area angle', default=2, min=0, max=60, description='Faces within this many degrees share one piece'); size: EnumProperty(name='Texture size', items=[(str(k), str(k) + ' px', '') for k in (32, 64, 128, 256, 512, 1024)], default='128'); color: FloatVectorProperty(name='Base color', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.6, .61, .62))
     @classmethod
     def poll(cls, c): return c.active_object and c.active_object.type == 'MESH' and c.mode == 'OBJECT' and not c.active_object.data.library
@@ -565,7 +566,7 @@ class PP_OT_setup(bpy.types.Operator):
         me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; return c.window_manager.invoke_props_dialog(self, width=320)
     def draw(self, c):
         l = self.layout; l.use_property_split = True; l.prop(self, 'uvs')
-        if self.uvs: l.prop(self, 'density'); l.prop(self, 'angle')
+        if self.uvs: l.prop(self, 'density'); l.prop(self, 'fit'); l.prop(self, 'angle', text='Flat angle (degrees)')
         else: l.prop(self, 'size')
         l.prop(self, 'color'); b = l.box()
         if self.uvs and c.active_object.data.uv_layers: b.label(text='This replaces the current UVs.', icon='ERROR')
@@ -575,11 +576,12 @@ class PP_OT_setup(bpy.types.Operator):
         if not len(ob.data.polygons): self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
         if not self.uvs and not ob.data.uv_layers.active: self.report({'ERROR'}, 'This object has no UVs yet'); return {'CANCELLED'}
         if self.uvs:
-            r = unwrap.pixel_unwrap(ob, self.density, self.angle)
+            r = unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
             if r is None: self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter'); return {'CANCELLED'}
             W, H, n = r; msg = '%d pieces on a %d x %d texture' % (n, W, H)
         else: W = H = int(self.size); msg = 'New %d px texture' % W
         im = bpy.data.images.new('T_%s_BC' % ob.name, W, H, alpha=True); a = np.empty((H, W, 4), np.uint8); a[:] = rgb8(self.color) + [255]; session.write(im, a); im.pack(); session.POOL.pop(im.name, None)
+        if self.uvs: wish(ob, im, [self.density, self.angle, self.fit, 'FLAT'])
         m = bpy.data.materials.new('M_%s' % ob.name)
         if m.node_tree is None: m.use_nodes = True
         nt = m.node_tree; b = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); t = nt.nodes.new('ShaderNodeTexImage'); t.image = im; t.interpolation = 'Closest'; t.location = (-320, 300); nt.links.new(t.outputs[0], b.inputs['Base Color']); b.inputs['Roughness'].default_value = .8; nt.nodes.active = t
@@ -625,6 +627,11 @@ def fresh(c):
     if s and s.bvh: s.touch_all(); k = s.unsaved; s.flush(True); s.unsaved = k
     edges()
     redraw(); return s
+def wish(ob, img, new=None):
+    """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None"""
+    if new is not None: img['pixel_painter_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
+    try: k = json.loads(img.get('pixel_painter_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) == 5 else None
+    except (ValueError, TypeError): return None
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
     @classmethod
@@ -660,6 +667,7 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
     """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
     bl_idname = 'pixel_painter.unwrap'; bl_label = 'Pixel Unwrap'
     how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts')])
+    fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); angle: FloatProperty(name='Flat area angle', default=15, min=0, max=60, description='Faces within this many degrees share one piece')
     paint: EnumProperty(name='Painting', items=[('KEEP', 'Move it to the new UVs', 'Makes a new texture and material with your painting, layers and the other maps in their new places. The old ones stay in the file'), ('LEAVE', 'Leave the texture alone', 'Only the UVs change, so what is painted will not line up any more')])
     corners: BoolProperty(name='Snap every corner too', default=False, description='Also round the corners inside each piece. Slightly bends slanted and round shapes')
@@ -668,11 +676,14 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         if img is None or not ob.data.uv_layers.active:
             if c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             return bpy.ops.pixel_painter.setup('INVOKE_DEFAULT')
-        k = unwrap.density_of(ob, *img.size); self.density = round(k, 1) if k > .5 else 12; return c.window_manager.invoke_props_dialog(self, width=340)
+        k = unwrap.density_of(ob, *img.size); self.now = k; w = wish(ob, img); self.density = w[0] if w else round(k, 1) if k > .5 else 12
+        if w: self.fit = w[2]; self.angle = w[1]
+        return c.window_manager.invoke_props_dialog(self, width=340)
     def draw(self, c):
-        l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density')
-        if self.how == 'FLAT': l.prop(self, 'angle')
-        l.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density'); l.prop(self, 'fit')
+        if self.how == 'FLAT': l.prop(self, 'angle', text='Flat angle (degrees)')
+        q = l.row(); q.active = self.fit == 'WHOLE'; q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        if getattr(self, 'now', 0): b.label(text='Now: %.1f pixels per meter (typical)' % self.now)
         if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
         else: b.label(text='What is painted will not line up any more.', icon='ERROR')
     def run(self, c, ed):
@@ -685,15 +696,17 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
             if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first (Edit Mode, select edges, Edge > Mark Seam)'); return {'CANCELLED'}
         s, m = ensure(c)
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
-        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h)
-        r = unwrap.seam_unwrap(ob, self.density, size=size) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None)
+        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
+        # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
+        same = [round(v, 4) if isinstance(v, float) else v for v in q] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
+        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
         if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
         W, H, n = r
-        if self.corners: unwrap.snap(me, W, H)
-        msg = '%d pieces on a %d x %d texture' % (n, W, H); new = img
+        if self.corners and whole: unwrap.snap(me, W, H)
+        msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H); new = img
         if keep:
             layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
-        s = fresh(c)
+        wish(ob, new, [self.density, self.angle, self.fit, self.how]); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
 class PP_OT_flow(UVOp, bpy.types.Operator):
@@ -712,11 +725,11 @@ class PP_OT_flow(UVOp, bpy.types.Operator):
             if not only.any(): self.report({'WARNING'}, 'Select the bent faces first'); return {'CANCELLED'}
         s, m = ensure(c)
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
-        s.flush(True); was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; r = unwrap.flow(ob, unwrap.density_of(ob, w, h), self.angle, (w, h), only=only)
+        s.flush(True); was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; q = wish(ob, img); k = q[0] if q else unwrap.density_of(ob, w, h); r = unwrap.flow(ob, k, self.angle, (w, h), only=only)
         if r is None: unwrap.set_uv(me, old); self.report({'INFO'}, 'These faces already line up' + ('' if ed else '. For sharper folds, raise the angle')); return {'CANCELLED'}
-        W, H, n, k = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); s = fresh(c)
+        W, H, n, cnt = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); wish(ob, new, [k, q[1] if q else 15., 'WHOLE', 'FLOW']); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved = True
-        self.report({'INFO'}, '%d faces lined up on a %d x %d texture%s' % (k, W, H, more)); return {'FINISHED'}
+        self.report({'INFO'}, '%d faces lined up on a %d x %d texture%s' % (cnt, W, H, more)); return {'FINISHED'}
 def carry(ob, canvas, old, W, H, layers, active, s):
     """copies of the object's materials and textures, rearranged to fit its new UVs"""
     uids = [i.uid for i in canvas.pixel_painter.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]

@@ -206,6 +206,7 @@ class Session:
             i = bpy.data.images.get(n)
             if i is None: continue
             a = read(i)
+            if n not in s.ids and bpy.data.images.get(n): s.ids[n] = ident(bpy.data.images[n])
             if n not in s.root: s.root[n] = (s.img.pixel_painter.layers[0].uid,)
             if n not in s.mbase or s.mbase[n].shape != a.shape:
                 s.mbase[n] = a.copy(); s.maps[n] = a
@@ -369,6 +370,7 @@ class Session:
         s.mapflush = {}
         for n in s.mbase:
             if n not in s.anew: s.absorb(n)
+        s.ids = {n: ident(bpy.data.images[n]) for n in s.mbase}
         link_maps(s.img, s.mbase)
     @staticmethod
     def new_item(p, name): it = p.layers.add(); it.uid = uuid.uuid4().hex[:10]; it.name = name; return it
