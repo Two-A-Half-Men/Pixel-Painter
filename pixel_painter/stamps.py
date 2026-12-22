@@ -355,6 +355,51 @@ def draw_hover():
         while len(t) > 4 and blf.dimensions(0, t)[0] > bw - 2 * pad - 50 * k: t = t[:-2]
         blf.position(0, x + pad, y + pad, 0); blf.draw(0, t); z = '%d x %d' % (W, H); blf.color(0, .7, .7, .7, 1); blf.position(0, x + bw - pad - blf.dimensions(0, z)[0], y + pad, 0); blf.draw(0, z)
     except Exception: pp().ERR.append(traceback.format_exc()); del pp().ERR[:-5]
+# ---------------------------------------------------------------- the stamp under the mouse
+GHOST = {}
+def ghost_shader():
+    if 'sh' not in GHOST:
+        i = gpu.types.GPUShaderCreateInfo(); v = gpu.types.GPUStageInterfaceInfo('pixel_painter_ghost'); v.smooth('VEC2', 'px'); i.push_constant('MAT4', 'mvp'); i.push_constant('FLOAT', 'alpha'); i.sampler(0, 'FLOAT_2D', 'img'); i.vertex_in(0, 'VEC3', 'pos'); i.vertex_in(1, 'VEC2', 'at'); i.vertex_out(v); i.fragment_out(0, 'VEC4', 'color')
+        i.vertex_source('void main() { px = at; gl_Position = mvp * vec4(pos, 1.0); }')
+        i.fragment_source('void main() { ivec2 p = ivec2(floor(px)); ivec2 n = textureSize(img, 0); if (p.x < 0 || p.y < 0 || p.x >= n.x || p.y >= n.y) { discard; } vec4 c = texelFetch(img, p, 0); if (c.a <= 0.0) { discard; } color = vec4(c.rgb, c.a * alpha); }')
+        GHOST['sh'] = gpu.shader.create_from_info(i)
+    return GHOST['sh']
+def will_paint(a, s, h, p):
+    """the part of a stamp that a click here really puts down: inside the selection and, with Lock transparency, on colored pixels"""
+    if (s.sel is None or not s.sel[h.y % s.H, h.x % s.W]) and not p.lock_alpha: return a
+    x, y, w, k = session.footprint(h, (a.shape[1], a.shape[0])); a = a.copy(); Y, X = np.mgrid[y:y + k, x:x + w]; ok = (X >= 0) & (Y >= 0) & (X < s.W) & (Y < s.H); X, Y = X.clip(0, s.W - 1), Y.clip(0, s.H - 1)
+    if s.sel is not None and s.sel[h.y % s.H, h.x % s.W]: ok &= s.sel[Y, X]
+    if p.lock_alpha and len(s.img.pixel_painter.layers): ok &= s.cur[Y, X, 3] > 0
+    a[~ok] = 0; return a
+def ghost_faces(s, h, size, p, eye, ortho):
+    """the faces the stamp lands on, with stamp pixels as texture coordinates. eye: camera position (or direction) in object space"""
+    x, y, w, k = session.footprint(h, size); lo, hi = s.UV.min(1), s.UV.max(1); on = s.ok & (lo[:, 0] < x + w) & (hi[:, 0] > x) & (lo[:, 1] < y + k) & (hi[:, 1] > y); isl = s.home(h) if p.inside else -1
+    if isl >= 0: on &= s.isl == isl
+    i = np.flatnonzero(on)
+    if not len(i): return None
+    P = s.V[s.T[i]]; to = np.broadcast_to(np.array(eye), (len(i), 3)) if ortho else np.array(eye) - P.mean(1); side = (s.N[i] * to).sum(1); hit = side[i == h.tri]
+    f = side > 0 if not len(hit) or hit[0] > 0 else side < 0; i, P, to = i[f], P[f], to[f]                 # only the side that is looked at
+    if not len(i): return None
+    o = np.argsort(-(to if not ortho else -P.mean(1) * np.array(eye)).sum(1) if ortho else -np.linalg.norm(to, axis=1)); return P[o].reshape(-1, 3).astype(np.float32), (s.UV[i][o].reshape(-1, 2) - (x, y)).astype(np.float32)
+def ghost(c, a, pos, at, mvp, alpha):
+    """draw stamp a on the given triangles; mvp leads to the clip space of the region"""
+    q = zlib.crc32(a.tobytes()) ^ a.shape[1]
+    if GHOST.get('key') != q: GHOST['key'] = q; GHOST['tex'] = gpu.types.GPUTexture((a.shape[1], a.shape[0]), format='RGBA8', data=gpu.types.Buffer('FLOAT', a.size, (a.astype(np.float32) / 255).ravel()))
+    from mathutils import Matrix
+    r = c.region; vp = gpu.state.viewport_get(); W, H = max(vp[2], 1), max(vp[3], 1); sx, sy = r.width / W, r.height / H; X0, Y0 = r.x - vp[0], r.y - vp[1]
+    fit = Matrix(((sx, 0, 0, 2 * X0 / W + sx - 1), (0, sy, 0, 2 * Y0 / H + sy - 1), (0, 0, 1, 0), (0, 0, 0, 1)))                # the cursor is drawn over the whole window
+    left = max([q.x + q.width for q in c.area.regions if q.type == 'TOOLS' and q.width > 1] + [r.x]); right = min([q.x for q in c.area.regions if q.type == 'UI' and q.width > 1] + [r.x + r.width])
+    old = gpu.state.scissor_get(); gpu.state.scissor_test_set(True); gpu.state.scissor_set(left, r.y, max(right - left, 1), r.height); gpu.state.blend_set('ALPHA'); dep = gpu.state.depth_test_get(); gpu.state.depth_test_set('NONE')
+    try: sh = ghost_shader(); b = batch_for_shader(sh, 'TRIS', {'pos': pos, 'at': at}); sh.bind(); sh.uniform_float('mvp', fit @ mvp); sh.uniform_float('alpha', alpha); sh.uniform_sampler('img', GHOST['tex']); b.draw(sh)
+    except Exception: GHOST['bad'] = True; raise                                                # a graphics driver that cannot do this gets the outline instead
+    finally: gpu.state.scissor_set(*old); gpu.state.scissor_test_set(False); gpu.state.blend_set('NONE'); gpu.state.depth_test_set(dep)
+def ghost_flat(c, a, s, h, p):
+    """the same in the Image Editor"""
+    from mathutils import Matrix
+    r = c.region; x, y, w, k = session.footprint(h, (a.shape[1], a.shape[0])); (x0, y0), (x1, y1) = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + w, y + k))]
+    pos = np.array([(x0, y0, 0), (x1, y0, 0), (x1, y1, 0), (x0, y0, 0), (x1, y1, 0), (x0, y1, 0)], np.float32); at = np.array([(0, 0), (w, 0), (w, k), (0, 0), (w, k), (0, k)], np.float32)
+    ok = np.zeros(a.shape[:2], bool); ok[max(-y, 0):max(s.H - y, 0), max(-x, 0):max(s.W - x, 0)] = True; a = a.copy(); a[~ok] = 0
+    ghost(c, a, pos, at, Matrix(((2 / r.width, 0, 0, -1), (0, 2 / r.height, 0, -1), (0, 0, 0, 0), (0, 0, 0, 1))), p.opacity)
 def draw_canvas():
     """pixel grid and border of a stamp canvas"""
     try:
@@ -403,5 +448,5 @@ for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
         UI.append(type('PP_PT_%s_%s' % (n, tag), (bpy.types.Panel,), {'bl_label': lab, 'bl_space_type': sp, 'bl_region_type': 'UI', 'bl_category': 'Stamps', 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn}))
 CLASSES = [PP_OT_stamp_use, PP_OT_stamp_new, PP_OT_stamp_edit, PP_OT_stamp_open, PP_OT_stamp_save, PP_OT_stamp_discard, PP_OT_stamp_select, PP_OT_stamp_rename, PP_OT_stamp_delete, PP_OT_stamp_import, PP_OT_stamp_folder, PP_OT_stamp_reload, PP_OT_stamp_hover, PP_PT_pick] + UI
 def stop():
-    STATE.update(loaded=False, hover=None, tex=None); STATE['windows'].clear(); LIB.clear()
+    GHOST.clear(); STATE.update(loaded=False, hover=None, tex=None); STATE['windows'].clear(); LIB.clear()
     if bpy.app.timers.is_registered(watch): bpy.app.timers.unregister(watch)

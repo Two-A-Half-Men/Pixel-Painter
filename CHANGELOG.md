@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-22
+### Changed
+- The Stamp tool shows the stamp itself under the mouse instead of a white box, in the 3D View and the Image Editor. It follows the surface and shows exactly what a click will paint, including turn, flip, opacity and an active selection
+
 ## [0.4.0] - 2026-12-22
 ### Added
 - Stamps tab with your own stamp library, available in every file

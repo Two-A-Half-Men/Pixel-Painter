@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.4.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.4.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.4.0.zip`](dist/pixel_painter-0.4.0.zip). Don't unzip it.
+1. Download [`dist/pixel_painter-0.4.1.zip`](dist/pixel_painter-0.4.1.zip). Don't unzip it.
 2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -52,7 +52,7 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 - **Save as Stamp** turns the pixels in a selection into a stamp: what you see, or only the active layer for see-through stamps
 - Rest the mouse on a stamp's name to see it large, in the tab and in the Brush panel's list
 - Edit, rename and delete your stamps; built-in ones open as a copy
-- Turn and flip before placing, with an outline of the exact area it will cover
+- The stamp itself shows under your mouse before you click, laid onto the surface with its turn, flip and opacity
 - Import PNG pictures (8-bit, up to 512 px)
 - Your stamps are plain PNG files in a personal folder, available in every .blend and kept when you update the add-on
 - Unfinished canvases are kept in the .blend when you save it

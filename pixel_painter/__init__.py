@@ -706,12 +706,14 @@ def wake():
             redraw()
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
 def cursor(c, tool, xy):
-    """outline of the pixels under the mouse"""
+    """outline of the pixels under the mouse, or the stamp itself"""
     try:
         s = session.S; r = c.region; a = c.area
         if s is None or s.img is None or r is None or r.type != 'WINDOW': return
         p = P(c); m = (xy[0] - r.x, xy[1] - r.y); n = p.size if p.tool in {'PENCIL', 'ERASER', 'SHADE', 'LINE'} else 1; pts = None
-        if p.tool == 'STAMP': a_ = stamps.turned(p); n = (a_.shape[1], a_.shape[0]) if a_ is not None else 1
+        a_ = stamps.turned(p) if p.tool == 'STAMP' else None; look = None
+        if a_ is not None and stamps.GHOST.get('bad'): n = (a_.shape[1], a_.shape[0]); a_ = None
+        if a_ is not None and any(k.st for k in session.POOL.values()): return                    # already being placed
         if a.type == 'VIEW_3D':
             ob, M, o, d = see(c, r, c.region_data, m)
             if ob is None: return
@@ -724,12 +726,18 @@ def cursor(c, tool, xy):
             old = {k: getattr(s, k) for k in s.GEO}
             try:
                 for k in s.GEO: setattr(s, k, v[k])
-                I = M.inverted_safe(); h = s.ray(I @ o, I.to_3x3() @ d, culling()); q = s.quad(h, n) if h else None
+                I = M.inverted_safe(); h = s.ray(I @ o, I.to_3x3() @ d, culling()); q = s.quad(h, n) if h and a_ is None else None
+                if h and a_ is not None:
+                    rv = c.region_data; ortho = not rv.is_perspective; V = rv.view_matrix.inverted(); eye = I.to_3x3() @ V.col[2].to_3d() if ortho else I @ V.translation
+                    a_ = stamps.will_paint(a_, s, h, p); look = stamps.ghost_faces(s, h, (a_.shape[1], a_.shape[0]), p, eye, ortho)
             finally:
                 for k in s.GEO: setattr(s, k, old[k])
+            if look: stamps.ghost(c, a_, *look, rv.perspective_matrix @ M, p.opacity)
             if q: pts = [v3.location_3d_to_region_2d(r, c.region_data, M @ session.Vector(k)) for k in q]
         elif a.spaces.active.image == s.img:
-            h = hit_2d(s, r, m); x, y, nx, ny = session.footprint(h, n); pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + nx, y), (x + nx, y + ny), (x, y + ny))]
+            h = hit_2d(s, r, m)
+            if a_ is not None: stamps.ghost_flat(c, stamps.will_paint(a_, s, h, p), s, h, p); return
+            x, y, nx, ny = session.footprint(h, n); pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + nx, y), (x + nx, y + ny), (x, y + ny))]
         if pts and all(k is not None for k in pts):
             pts = [(k[0] + r.x, k[1] + r.y) for k in pts]; gpu.state.blend_set('ALPHA'); outline(pts, (0, 0, 0, .8), 3.5); outline(pts, (1, 1, 1, 1), 1.5); gpu.state.blend_set('NONE')
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
