@@ -682,6 +682,27 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
+class PP_OT_flow(UVOp, bpy.types.Operator):
+    """Make pixels run straight across dents and folds. Bent areas become one connected piece on the texture, flat pieces stay as they are. In Edit Mode only the selected faces are used"""
+    bl_idname = 'pixel_painter.line_up'; bl_label = 'Line Up Pixels'
+    angle: FloatProperty(name='Connect folds up to', default=60, min=5, max=89, description='Faces that meet at a sharper angle than this stay separate, like the corners of a box. Raise it to run pixels around sharper folds')
+    def invoke(self, c, e): return c.window_manager.invoke_props_dialog(self, width=340)
+    def draw(self, c):
+        l = self.layout; l.use_property_split = True; l.prop(self, 'angle', text='Connect up to (degrees)'); b = l.box(); b.label(text='Only the selected faces.' if c.mode == 'EDIT_MESH' else 'All bent areas of this object.'); b.label(text='Your painting moves along to a new texture. The old one stays.'); b.label(text='Dents may need a touch-up where pieces used to end.')
+    def run(self, c, ed):
+        ob, node, img = active_canvas(c); me = ob.data
+        if img is None or not me.uv_layers.active: self.report({'ERROR'}, 'No texture here yet: use Quick Setup'); return {'CANCELLED'}
+        only = None
+        if ed:
+            only = np.empty(len(me.polygons), bool); me.polygons.foreach_get('select', only)
+            if not only.any(): self.report({'WARNING'}, 'Select the bent faces first'); return {'CANCELLED'}
+        s, m = ensure(c)
+        if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
+        s.flush(True); was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; r = unwrap.flow(ob, unwrap.density_of(ob, w, h), self.angle, (w, h), only=only)
+        if r is None: unwrap.set_uv(me, old); self.report({'INFO'}, 'These faces already line up' + ('' if ed else '. For sharper folds, raise the angle')); return {'CANCELLED'}
+        W, H, n, k = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); s = fresh(c)
+        if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved = True
+        self.report({'INFO'}, '%d faces lined up on a %d x %d texture%s' % (k, W, H, more)); return {'FINISHED'}
 def carry(ob, canvas, old, W, H, layers, active, s):
     """copies of the object's materials and textures, rearranged to fit its new UVs"""
     uids = [i.uid for i in canvas.pixel_painter.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
@@ -1037,7 +1058,7 @@ def ui_main(self, c):
     r = l.row(align=True); r.operator('pixel_painter.setup', icon='MOD_UVPROJECT'); r.operator('pixel_painter.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
     r = l.row(align=True); r.operator('pixel_painter.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
 def ui_uv(self, c):
-    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV')
+    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV'); l.operator('pixel_painter.line_up', icon='MOD_LATTICE')
     if s and s.grid_share is not None and s.ob and s.ob == c.active_object: l.label(text='%d%% of UV corners on the grid' % (s.grid_share * 100), icon='CHECKMARK' if s.grid_share > .995 else 'INFO')
     if c.area.type == 'IMAGE_EDITOR' and c.mode == 'EDIT_MESH': l.prop(c.space_data.uv_editor, 'pixel_round_mode', text='While moving UVs')
 def ui_brush(self, c):
@@ -1132,7 +1153,7 @@ def keeper():
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def first(): default_palette()
 
-CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PP_Color, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():

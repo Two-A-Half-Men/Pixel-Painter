@@ -164,3 +164,133 @@ class Mover:
         if normal and len(t):                                                                  # a turned piece needs its bump directions turned too
             To, Bo = s.frames(s.a); Tn, Bn = s.frames(s.b); n = (c[:, :2].astype(float) - 128) / 127; v = To[t] * n[:, :1] + Bo[t] * n[:, 1:]; x, y = (v * Tn[t]).sum(1), (v * Bn[t]).sum(1); g = np.clip((Tn[t] * Bn[t]).sum(1), -.95, .95); m = np.stack([x - g * y, y - g * x], 1) / (1 - g * g)[:, None]; c = c.copy(); c[:, :2] = np.clip(np.rint(m * 127 + 128), 0, 255)
         out[ys, xs] = c; f = out.reshape(-1, 4); f[bt] = f[bf]; return out
+
+# ---------------------------------------------------------------- pixels that run across dents and folds
+def flow(ob, density, limit, like, pad=2, only=None):
+    """lay bent areas out as one connected grid: every four-sided patch gets whole rows and columns, shared with its neighbours, so pixels line up across
+    every fold. Everything else keeps its place and pixels. only: faces to use, else every bent area. Returns (width, height, pieces, faces changed)"""
+    me = ob.data; W, H = like; bm = bmesh.new(); bm.from_mesh(me); bm.faces.ensure_lookup_table(); uvl = bm.loops.layers.uv.active; num = bm.faces.layers.int.new('pp_n'); M = ob.matrix_world; old = {}
+    N = M.to_3x3().inverted_safe().transposed(); nor = {f: (N @ f.normal).normalized() if f.normal.length else Vector((0, 0, 1)) for f in bm.faces}; seam = lambda e: e.seam or len(e.link_faces) != 2; lim = math.cos(math.radians(limit)); size = np.array(like, float)
+    bend = lambda e: nor[e.link_faces[0]].dot(nor[e.link_faces[1]])
+    # areas: faces joined over folds up to the limit
+    ok = lambda f: len(f.verts) <= 4 and (only is None or only[f.index]); todo = set(); seen = set()
+    for f in bm.faces:
+        if f in seen or not ok(f): continue
+        seen.add(f); g = [f]; st = [f]
+        while st:
+            for e in st.pop().edges:
+                if seam(e) or bend(e) < lim: continue
+                for o in e.link_faces:
+                    if o not in seen and ok(o): seen.add(o); g.append(o); st.append(o)
+        inner = {e for f in g for e in f.edges if not seam(e) and all(o in seen for o in e.link_faces) and bend(e) >= lim}
+        if len(g) > 1 and any(torn(e, uvl, like) for e in inner): todo |= set(g)                       # already connected areas stay as they are
+    if not todo: bm.free(); return None
+    # the other faces keep their pixels: whole old pieces are only moved
+    charts = []; left = [f for f in bm.faces if f not in todo]; seen = set(); isl = []
+    for f in left:
+        if f in seen: continue
+        seen.add(f); g = [f]; st = [f]
+        while st:
+            for e in st.pop().edges:
+                if len(e.link_faces) != 2 or torn(e, uvl, like): continue
+                for o in e.link_faces:
+                    if o not in seen and o not in todo: seen.add(o); g.append(o); st.append(o)
+        isl.append(g)
+    same = {}
+    for g in isl:                                                                                # pieces that share the same pixels keep sharing them
+        P = np.array([l[uvl].uv for f in g for l in f.loops]) * size; same.setdefault(tuple(np.round(np.r_[P.min(0), P.max(0)], 1)), []).append(g)
+    for G in same.values():
+        ls = [(f.index, k) for g in G for f in g for k in range(len(f.loops))]; P = np.array([l[uvl].uv for g in G for f in g for l in f.loops]) * size; P -= np.floor(P.min(0) + 1e-3); s = np.maximum(np.ceil(P.max(0) - 1e-3), 1); charts.append((ls, P, (int(s[0]), int(s[1]))))
+    # triangles become four-sided patches again; remember which corner belongs to which old face
+    was = {}
+    for f in todo:
+        for k, l in enumerate(f.loops): was.setdefault((f.index, l.vert.index), k); old[(f.index, l.vert.index)] = np.array(l[uvl].uv) * size
+        f[num] = f.index
+    tris = [f for f in todo if len(f.verts) == 3]; quads = [([v for v in f.verts], [f]) for f in todo if len(f.verts) == 4]; pairs = []
+    P3 = {v: M @ v.co for f in todo for v in f.verts}
+    def ring(a, b, e):
+        """corners of two triangles that share edge e, in order"""
+        x, y = [l for l in a.loops if l.edge == e][0], [v for v in b.verts if v not in e.verts][0]; return [x.vert, y, x.link_loop_next.vert, x.link_loop_prev.vert]
+    for e in {e for f in tris for e in f.edges if not seam(e)}:
+        a, b = e.link_faces
+        if a not in todo or b not in todo or len(a.verts) != 3 or len(b.verts) != 3 or bend(e) < lim: continue
+        q = ring(a, b, e); p = [P3[v] for v in q]; bad = 0.
+        for i in range(4): u, w = p[i - 1] - p[i], p[(i + 1) % 4] - p[i]; bad += abs(math.pi / 2 - u.angle(w, math.pi / 2))
+        d1, d2 = (p[0] - p[2]).length, (p[1] - p[3]).length; pairs.append((bad + (1 - bend(e)) * 2 + abs(d1 - d2) / max(d1, d2, 1e-9) - (.6 if not torn(e, uvl, like) else 0), e.index, q, a, b))
+    used = set()
+    for _, _, q, a, b in sorted(pairs, key=lambda k: k[:2]):
+        if a in used or b in used: continue
+        used |= {a, b}; quads.append((q, [a, b]))
+    rest = [f for f in tris if f not in used]; patch = {f: i for i, (_, F) in enumerate(quads) for f in F}; nq = len(quads); quads += [(list(f.verts), [f]) for f in rest]; patch.update({f: nq + i for i, f in enumerate(rest)})
+    area3 = lambda i: sum(f.calc_area() for f in quads[i][1]); link = {}
+    for f in todo:
+        for e in f.edges:
+            if not seam(e) and bend(e) >= lim:
+                a, b = [patch.get(k) for k in e.link_faces]
+                if a is not None and b is not None and a != b: link.setdefault(patch[f], []).append((b if patch[f] == a else a, e, bend(e)))
+    # walk over the patches, flattest folds first, and give each one its place in the grid
+    where = {}; pieces_ = []; order = sorted(range(len(quads)), key=lambda i: (i >= nq, -area3(i)))
+    import heapq
+    for s0 in order:
+        if s0 in where: continue
+        cell = {}; v = quads[s0][0]; where[s0] = dict(zip(v, ((0, 0), (1, 0), (1, 1), (0, 1)))); cell[(0, 0)] = s0; mem = [s0]; heap = []; n = 0
+        def push(i):
+            nonlocal n
+            for j, e, c in link.get(i, ()):
+                if j not in where: n += 1; heapq.heappush(heap, (j >= nq, 1 - c, n, i, j, e))
+        push(s0)
+        while heap:
+            _, _, _, i, j, e = heapq.heappop(heap)
+            if j in where: continue
+            a, b = e.verts
+            if a not in where[i] or b not in where[i]: continue
+            A, B = np.array(where[i][a]), np.array(where[i][b]); D = B - A
+            if abs(D).sum() != 1: continue                                                       # a slanted side of a single triangle: nothing lines up there
+            ins = np.mean([where[i][k] for k in where[i]], 0); out = np.array((-D[1], D[0])); out = out if (ins - (A + B) / 2) @ out < 0 else -out; key = tuple(np.minimum(np.minimum(A, B), np.minimum(A, B) + out))
+            if key in cell: continue
+            q = quads[j][0]
+            if len(q) == 4:
+                k = q.index(a); nb = q[(k + 1) % 4], q[k - 1]
+                if b not in nb: continue
+                o = q[(k + 2) % 4]; far = nb[1] if nb[0] == b else nb[0]; where[j] = {a: tuple(A), b: tuple(B), far: tuple(A + out), o: tuple(B + out)}
+            else: t = next(x for x in q if x not in (a, b)); da, db = (P3[t] - P3[a]).length, (P3[t] - P3[b]).length; where[j] = {a: tuple(A), b: tuple(B), t: tuple((A if da <= db else B) + out)}
+            cell[key] = j; mem.append(j); push(j)
+        pieces_.append(mem)
+    changed = 0
+    for mem in pieces_:
+        # width of every column and height of every row, in whole pixels. What was there before counts, so painting stays sharp
+        side = ({}, {})
+        for i in mem:
+            w = where[i]; vs = list(w)
+            for x in range(len(vs)):
+                for y in range(x + 1, len(vs)):
+                    a, b = vs[x], vs[y]; A, B = w[a], w[b]
+                    if abs(A[0] - B[0]) + abs(A[1] - B[1]) != 1: continue
+                    ax = 0 if A[0] != B[0] else 1; L = (P3[a] - P3[b]).length * density; f = next((f for f in quads[i][1] if a in f.verts and b in f.verts), None)
+                    if f is not None: d = old[(f.index, a.index)] - old[(f.index, b.index)]; o = float(np.hypot(*d)); L = o if abs(o - L) <= .25 * L + .6 else L
+                    side[ax].setdefault(min(A[ax], B[ax]), []).append((L, area3(i) + 1e-9))
+        def lines(d):
+            lo, hi = min(d), max(d); at = {lo: 0}
+            for k in range(lo, hi + 1): v = sorted(d.get(k, [(1, 1)])); c = np.cumsum([x[1] for x in v]); at[k + 1] = at[k] + max(1, int(np.floor(v[int(np.searchsorted(c, c[-1] / 2))][0] + .5)))
+            return at
+        X, Y = lines(side[0] or {0: [(1, 1)]}), lines(side[1] or {0: [(1, 1)]}); put = lambda w, v: np.array((X.get(w[v][0], 0), Y.get(w[v][1], 0)), float)
+        # turn it the way the largest patch was turned before
+        best = max(mem, key=area3); w = where[best]; J = np.zeros((2, 2)); f = quads[best][1][0]; vs = [v for v in f.verts]
+        a = np.array([put(w, vs[1]) - put(w, vs[0]), put(w, vs[2]) - put(w, vs[0])]).T; b = np.array([old[(f.index, vs[1].index)] - old[(f.index, vs[0].index)], old[(f.index, vs[2].index)] - old[(f.index, vs[0].index)]]).T
+        if abs(np.linalg.det(a)) > 1e-9: J = b @ np.linalg.inv(a)
+        T = max((np.array(((c, 0), (0, d))) if not r else np.array(((0, c), (d, 0))) for r in (0, 1) for c in (1, -1) for d in (1, -1)), key=lambda T: (T * J).sum())
+        ls, P = [], []
+        for i in mem:
+            for f in quads[i][1]:
+                for v in f.verts: ls.append((f.index, was[(f.index, v.index)])); P.append(T @ put(where[i], v))
+                changed += 1
+        P = np.array(P); P -= P.min(0); s = P.max(0); charts.append((ls, P, (int(max(s[0], 1)), int(max(s[1], 1)))))
+    folds = [e.index for e in bm.edges if not seam(e) and all(f in todo for f in e.link_faces) and bend(e) >= lim]; broken = sum(torn(bm.edges[i], uvl, like) for i in folds) if folds and not bm.edges.ensure_lookup_table() else 0
+    bm.free(); sizes = [c[2] for c in charts]; res = core.pack(sizes, pad, size=like) or core.pack(sizes, pad)
+    if not res: return None
+    W2, H2, pos = res; uv = get_uv(me).reshape(-1, 2).astype(float); start = [p.loop_start for p in me.polygons]
+    for (ls, P, _), p in zip(charts, pos):
+        for (f, k), q in zip(ls, P): uv[start[f] + k] = ((q[0] + p[0]) / W2, (q[1] + p[1]) / H2)
+    keep = get_uv(me); set_uv(me, uv); bm = bmesh.new(); bm.from_mesh(me); bm.edges.ensure_lookup_table(); uvl = bm.loops.layers.uv.active; now = sum(torn(bm.edges[i], uvl, (W2, H2)) for i in folds); bm.free()
+    if now >= broken: set_uv(me, keep); return None                                              # as good as it gets already
+    return W2, H2, len(charts), changed

@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-22
+### Added
+- Line Up Pixels: connects crumpled or bent faces on the texture so that pixels line up across every fold, with a limit for how sharp a fold may be
+
 ## [0.8.0] - 2026-12-22
 ### Added
 - 3D symmetry, replacing the simple Mirror option: works with every painting tool and stamps, finds the opposite spot on the surface even on bent models, reaches separate objects, offers four centers, and shows the mirror and a preview of the other side
