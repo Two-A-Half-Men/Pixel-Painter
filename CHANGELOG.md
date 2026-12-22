@@ -6,6 +6,12 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-22
+### Added
+- 3D symmetry, replacing the simple Mirror option: works with every painting tool and stamps, finds the opposite spot on the surface even on bent models, reaches separate objects, offers four centers, and shows the mirror and a preview of the other side
+### Changed
+- Mirroring in the Image Editor follows the model instead of flipping the texture
+
 ## [0.7.3] - 2026-12-22
 ### Fixed
 - Empty pixels are see-through on the model instead of black, for example a new layer with Base hidden

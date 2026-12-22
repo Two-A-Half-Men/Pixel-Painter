@@ -444,9 +444,6 @@ class Session:
             if float(s.N[i] @ np.array(d)) < 0: return s.hit_at(i, co)
             o = co + d * max(1e-5, dist * 1e-6)
         return None
-    def mirrored(s, h, ax):
-        if h.co is None: return Hit(s.W - 1 - h.x if ax == 0 else h.x, s.H - 1 - h.y if ax == 1 else h.y)
-        c = Vector(h.co); c[ax] = -c[ax]; co, n, i, d = s.bvh.find_nearest(c); return s.hit_at(i, co) if co is not None and d < .02 * (np.ptp(s.V, axis=0).max() + 1e-9) else None
     # ------------------------------------------------ screen output
     def touch(s, r):
         r = (max(r[0], 0), max(r[1], 0), min(r[2], s.W), min(r[3], s.H))
@@ -532,13 +529,14 @@ class Session:
             i = isl if isinstance(isl, np.ndarray) else np.full(len(xs), isl); k = (i < 0) | (s.owner[ys, xs] == i); xs, ys = xs[k], ys[k]
         if s.sel is not None: k = s.sel[ys, xs]; xs, ys = xs[k], ys[k]
         k = core.pattern(s.st['pat'], xs, ys); return xs[k], ys[k]
-    def put(s, xs, ys, isl=-1, colors=None):
-        """paint texels once per stroke. colors: optional RGBA per texel"""
+    def put(s, xs, ys, isl=-1, colors=None, copy=False):
+        """paint texels once per stroke. colors: optional RGBA per texel. copy: these are the mirrored texels of another put"""
         xs, ys = np.asarray(xs, int).ravel(), np.asarray(ys, int).ravel()
         if colors is not None:                                                              # keep colours lined up with the texels that survive
             tmp = np.zeros((s.H, s.W, 4), np.uint8); k = (xs >= 0) & (ys >= 0) & (xs < s.W) & (ys < s.H); tmp[ys[k], xs[k]] = np.asarray(colors)[k]
-        xs, ys = s._allowed(xs, ys, isl); t = s.st; k = ~t['mask'][ys, xs]; xs, ys = xs[k], ys[k]
+        xs, ys = (xs, ys) if copy else s._allowed(xs, ys, isl); t = s.st; k = ~t['mask'][ys, xs]; xs, ys = xs[k], ys[k]
         if not len(xs): return
+        if t.get('mirror') and not copy: t['mirror'](s, xs, ys, None if colors is None else tmp[ys, xs])
         d = s.data[t['uid']]; old = t['before'][ys, xs]
         if t['lock']: k = old[:, 3] > 0; xs, ys, old = xs[k], ys[k], old[k]
         if not len(xs): return
@@ -557,13 +555,11 @@ class Session:
         if t['r']: x0, y0, x1, y1 = t['r']; s.data[t['uid']][y0:y1, x0:x1] = t['before'][y0:y1, x0:x1]; s.touch(t['r'])
         t['mask'][:] = False; t['r'] = None
         for k in t['maps']: k['now'][:] = k['before']; H, W = k['now'].shape[:2]; s.compose(k['name'], (0, 0, W, H))
-    def dab(s, hits, size, shape, mirror=()):
+    def dab(s, hits, size, shape):
         o = core.brush(size, shape)
         for h in hits:
             if h is None: continue
-            todo = [h]
-            for ax in mirror: todo += [q for q in (s.mirrored(k, ax) for k in list(todo)) if q]
-            for q in todo: s.put(q.x + o[:, 0], q.y + o[:, 1], s.home(q))
+            s.put(h.x + o[:, 0], h.y + o[:, 1], s.home(h))
     def home(s, h):
         """piece that limits the brush; none where UVs repeat outside the texture"""
         return h.isl if h.isl >= 0 and s.owner is not None and 0 <= h.x < s.W and 0 <= h.y < s.H and s.owner[h.y, h.x] == h.isl else -1

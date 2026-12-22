@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.7.3** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.8.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.7.3.zip`](dist/pixel_painter-0.7.3.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixel_painter-0.8.0.zip`](dist/pixel_painter-0.8.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -29,7 +29,6 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 - Outline that shows exactly which pixels the brush will hit, on any model you can paint
 - Square and round brushes, 1 to 64 px, with opacity
 - Patterns: solid, checker, 12%, 25% and 75% dots, lines
-- Mirror painting on X, Y and Z
 - **Stay on this piece** locks painting to the active object; other objects are left alone even when a stroke runs over them
 - **Stop at panel edges** keeps the brush from spilling onto unrelated parts of the texture
 - **Lock transparency** repaints only pixels that already have color
@@ -69,6 +68,17 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 - Makes missing textures by itself, starting from the material's current values, so nothing changes until you paint
 - Emission glows in the brush color; 0 removes glow
 - Save PNG can save the painted maps next to the color texture
+
+### Symmetry
+- Paint both sides at once across X, Y, Z or any mix, with every painting tool: pencil, eraser, line, rectangle, ellipse, fill, shade, normal and stamp, including roughness, metallic, emission and normals
+- Works on the 3D surface, not on the texture: UVs can be laid out differently on each side
+- Copes with bent and damaged models that only roughly match
+- Reaches a separate object on the other side, with its own texture (turn on **Stay on this piece** to prevent that)
+- Stamps are flipped as in a real mirror
+- Center: object origin, middle of the object, 3D cursor (with its rotation) or world center
+- Shows the mirror in the 3D View, an outline of the brush or stamp on the other side, and how much of the object has a match
+- One undo step for all sides
+- In the Image Editor it mirrors on the model as well; on a stamp canvas it flips the picture
 
 ### Normal brush
 - Works like Shade: left button raises, right button presses in, one step per stroke, up to a limit so it never flips inside out

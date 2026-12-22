@@ -6,7 +6,7 @@ from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, unwrap, session, stamps, maps
+from . import core, unwrap, session, stamps, maps, symmetry
 from .session import Session, Hit, canvas_node
 
 TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
@@ -133,7 +133,8 @@ class PP_Scene(bpy.types.PropertyGroup):
     bump: FloatProperty(name='Strength', default=.5, min=.05, max=1, subtype='FACTOR', description='How far one stroke raises or presses in. Go over it again for more')
     use_bump: BoolProperty(name='Stamp normals', description='Press the stamp into the normal map: left button raises, right button presses in'); stamp_color: BoolProperty(name='Stamp color too', description='Also put down the colors of the stamp, not only its relief')
     relief: EnumProperty(name='Height from', default='BOTH', items=[('BOTH', 'Shape and brightness', 'The whole stamp stands out, its light parts most'), ('SHAPE', 'Shape only', 'The whole stamp gets the same height'), ('LIGHT', 'Brightness only', 'Light parts stand out, the darkest parts stay level')])
-    mx: BoolProperty(name='X', description='Mirror across the X axis of the object'); my: BoolProperty(name='Y', description='Mirror across the Y axis of the object'); mz: BoolProperty(name='Z', description='Mirror across the Z axis of the object')
+    mx: BoolProperty(name='X', description='Also paint on the other side, left to right along X', update=lambda s, c: redraw()); my: BoolProperty(name='Y', description='Also paint on the other side along Y', update=lambda s, c: redraw()); mz: BoolProperty(name='Z', description='Also paint on the other side along Z (top and bottom)', update=lambda s, c: redraw())
+    sym_center: EnumProperty(name='Center', items=[('OBJECT', 'Object origin', 'The origin and directions of the object you paint on'), ('BOUNDS', 'Middle of object', 'The middle of its size. Use this when the origin is not in the middle'), ('CURSOR', '3D cursor', 'The place and rotation of the 3D cursor. One shared center for several objects'), ('WORLD', 'World center', 'One shared center for several objects')], description='Where the mirror stands', update=lambda s, c: redraw()); sym_show: BoolProperty(name='Show mirror', default=True, description='Draw the mirror in the 3D View', update=lambda s, c: redraw())
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
     ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color); swatch: IntProperty(default=-1, options={'HIDDEN'})
     stamp_id: StringProperty(default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
@@ -160,6 +161,20 @@ def see(c, region, rv, xy):
 def canvas_of(ob):
     n = canvas_node(ob.active_material) or next((k for m in ob.material_slots if (k := canvas_node(m.material))), None); return n, n.image if n else None
 def hit_2d(s, region, xy): u, v = region.view2d.region_to_view(*xy); x, y = int(np.floor(u * s.W)), int(np.floor(v * s.H)); return Hit(x, y)
+def sym_ok(o): return problem(canvas_of(o)[1]) is None
+def sym_session(o):
+    """session of this object with its shape looked up; the session keeps looking at the object it was on"""
+    n, img = canvas_of(o)
+    if problem(img): return None
+    s = session.POOL.get(img.name); was = s.ob if s else None
+    if s is None: s = attach(img, o, n)
+    elif s.st is None: s.use(o)
+    elif o.name not in s.geos: s.use(o, False)
+    if was is not None and was != o: s.use(was, False)
+    return s
+def sym_known(o):
+    """the same without doing any work"""
+    img = canvas_of(o)[1]; return session.POOL.get(img.name) if img else None
 class PP_OT_stroke(bpy.types.Operator):
     """Paint with the chosen tool"""
     bl_idname = 'pixel_painter.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
@@ -190,7 +205,8 @@ class PP_OT_stroke(bpy.types.Operator):
                 s.sel = None
                 extra = self.extra(ob, s)
                 if not self.color and not extra: s = None
-                elif not s.begin(*self.how, self.color, extra): s = None; self.report({'WARNING'}, 'The layer on %s is locked or hidden' % ob.name)
+                elif s.begin(*self.how, self.color, extra): s.st['mirror'] = self.mirror
+                else: s = None; self.report({'WARNING'}, 'The layer on %s is locked or hidden' % ob.name)
         self.parts[ob.name] = s; return s
     def extra(self, ob, s):
         """roughness, metallic and emission textures of this object, made when they are missing"""
@@ -202,6 +218,25 @@ class PP_OT_stroke(bpy.types.Operator):
         if L: adopt(s)
         if bad and not self.told: self.told = True; self.report({'WARNING'}, bad[0])
         return L
+    def prepare(self, ob, s):
+        """work out where the other side of this object is, before anything is painted on it"""
+        if ob is None or ob.name in self.sym or not symmetry.axes(self.p): return
+        self.sym[ob.name] = symmetry.tables(self.c, self.p, ob, self.p.stay, sym_session, sym_ok) if s.bvh is not None else []; s.use(ob, False)
+        if not self.sym[ob.name] and not self.told: self.told = True; self.report({'INFO'}, 'Nothing on %s matches on the other side of the mirror. Try another Center' % ob.name)
+    def mirror(self, s, xs, ys, cols):
+        """repeat painted texels on the other side"""
+        ob = s.ob if s.bvh is not None else None
+        if ob is None:                                                                          # a stamp canvas or a texture without a model: flip the picture
+            for k in ((1, 0), (0, 1), (1, 1)):
+                if (k[0] and not self.p.mx) or (k[1] and not self.p.my): continue
+                s.put(s.W - 1 - xs if k[0] else xs, s.H - 1 - ys if k[1] else ys, -1, cols, True)
+            return
+        f = ys * s.W + xs
+        for o, t in self.sym.get(ob.name, ()):
+            q = s if o == ob else self.part(o)
+            if q is None or q.st is None: continue
+            d, i = t.of(f)
+            if len(d): q.put(d % q.W, d // q.W, -1, None if cols is None else cols[i], True)
     def sessions(self):
         out = [self.s]
         for s in self.parts.values():
@@ -214,7 +249,7 @@ class PP_OT_stroke(bpy.types.Operator):
             j = i
             while j < len(pts) and pts[j].ob == pts[i].ob and pts[j].s is pts[i].s: j += 1
             s = pts[i].s or self.s
-            if pts[i].ob is not None: s.use(pts[i].ob, False)
+            if pts[i].ob is not None: s.use(pts[i].ob, False); self.prepare(pts[i].ob, s)
             s.dab(pts[i:j], *how); i = j
         if self.ob is not None: self.s.use(self.ob, False)
     @staticmethod
@@ -258,14 +293,12 @@ class PP_OT_stroke(bpy.types.Operator):
             a = stamps.turned(p); v = core.luma(a[a[..., 3] > 0]) if a is not None and a[..., 3].any() else np.zeros(1); self.want['bump'] = (lift, p.relief, float(v.min()), float(v.max())); color = p.stamp_color
         self.color = color; extra = self.extra(self.ob or (active_canvas(c)[0] if active_canvas(c)[2] == s.img else None), s)
         if not color and not extra: return {'CANCELLED'}
+        self.sym = {}; self.prepare(s.ob, s)
         if not s.begin(*self.how, color, extra): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
-        self.mir = tuple(i for i, m in enumerate((p.mx, p.my, p.mz)) if m and not (self.two_d and i == 2))
+        if symmetry.axes(p): s.st['mirror'] = self.mirror
         if t == 'FILL':
             if 0 <= h.x < s.W and 0 <= h.y < s.H:
                 s.fill(h, p.fill, p.tol)
-                for ax in self.mir:
-                    q = s.mirrored(h, ax)
-                    if q: s.fill(q, p.fill, p.tol)
             return self.done(c)
         self.multi = not self.two_d and (s.sel is None or p.stay) and t in {'PENCIL', 'ERASER', 'SHADE', 'NORMAL', 'LINE'}                  # with a selection the stroke stays in it
         self.apply(xy, h, True); s.flush(); c.area.tag_redraw(); self.timer = c.window_manager.event_timer_add(.03, window=c.window); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
@@ -274,6 +307,9 @@ class PP_OT_stroke(bpy.types.Operator):
         if h and 0 <= h.x < s.W and 0 <= h.y < s.H and s.out[h.y, h.x, 3]: setattr(self.p, 'second' if self.second else 'main', s.out[h.y, h.x, :3] / 255)
     def sel(self, h):
         s = self.s; a, b = self.h0, h; x0, x1 = sorted((a.x, b.x)); y0, y1 = sorted((a.y, b.y)); x0, y0 = max(x0, 0), max(y0, 0); m = np.zeros((s.H, s.W), bool); m[y0:max(y1, 0) + 1, x0:max(x1, 0) + 1] = True; s.sel = m if m.any() else None; s.sel_box = (x0, y0, min(max(x1, 0) + 1, s.W), min(max(y1, 0) + 1, s.H))
+    def again(self):
+        for k in self.sessions():
+            if k.st: k.reset_stroke()
     def shape(self, h):
         a = self.h0; p = self.p
         if a is None or h is None or a.isl != h.isl: return []
@@ -286,10 +322,9 @@ class PP_OT_stroke(bpy.types.Operator):
                 if q is None: last = None; continue
                 if last is not None and (q.x, q.y, q.isl, q.ob) == (last.x, last.y, last.isl, last.ob): continue
                 pts += self.join(last, q) if last else [q]; last = q
-            self.prev = last; self.paint(pts, p.size, p.shape, self.mir)
+            self.prev = last; self.paint(pts, p.size, p.shape)
         elif t == 'LINE':
-            for k in self.sessions():
-                if k.st: k.reset_stroke()
+            self.again()
             if self.two_d: pts = [Hit(x, y) for x, y in core.line(self.h0.x, self.h0.y, h.x, h.y)]
             else:
                 pts = []; last = self.h0
@@ -297,18 +332,15 @@ class PP_OT_stroke(bpy.types.Operator):
                 for q in self.trace(self.start, xy):
                     if q is None: last = None; continue
                     pts += self.join(last, q) if last else [q]; last = q
-                if self.h0 and h and all(q.isl == h.isl and q.ob == h.ob for q in [self.h0] + pts) and h.ob == self.ob: pts = [Hit(x, y, h.isl, h.tri, h.co if i else self.h0.co) for i, (x, y) in enumerate(core.line(self.h0.x, self.h0.y, h.x, h.y))] if not self.mir else pts
+                if self.h0 and h and all(q.isl == h.isl and q.ob == h.ob for q in [self.h0] + pts) and h.ob == self.ob: pts = [Hit(x, y, h.isl, h.tri, h.co if i else self.h0.co) for i, (x, y) in enumerate(core.line(self.h0.x, self.h0.y, h.x, h.y))]
             for q in pts: q.ob, q.s = q.ob or self.ob, q.s or self.s
-            self.paint(pts, p.size, p.shape, self.mir)
+            self.paint(pts, p.size, p.shape)
         elif t in {'RECT', 'ELLIPSE'}:
             if h is None or self.h0 is None or h.isl != self.h0.isl: return
-            s.reset_stroke(); q = self.shape(h); o = core.brush(p.size if not p.filled else 1, p.shape); a = np.array(q).reshape(-1, 2); a = (a[:, None] + o[None]).reshape(-1, 2); s.put(a[:, 0], a[:, 1], h.isl)
-            for ax in self.mir:
-                m0, m1 = s.mirrored(self.h0, ax), s.mirrored(h, ax)
-                if m0 and m1 and m0.isl == m1.isl: a = np.array((core.rect_pts if t == 'RECT' else core.ellipse_pts)(m0.x, m0.y, m1.x, m1.y, p.filled)).reshape(-1, 2); s.put(a[:, 0], a[:, 1], m1.isl)
+            self.again(); q = self.shape(h); o = core.brush(p.size if not p.filled else 1, p.shape); a = np.array(q).reshape(-1, 2); a = (a[:, None] + o[None]).reshape(-1, 2); s.put(a[:, 0], a[:, 1], h.isl)
         elif t == 'STAMP':
             if h is None: return
-            s.reset_stroke(); a = stamps.turned(p)
+            self.again(); a = stamps.turned(p)
             if a is None: return
             ys, xs = np.nonzero(a[..., 3]); s.put(xs + h.x - a.shape[1] // 2, ys + h.y - a.shape[0] // 2, h.isl, a[ys, xs])
     def modal(self, c, e):
@@ -820,6 +852,56 @@ def wake():
             if was and s is session.S: s.use(was, False)
             redraw()
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+SYM_WAKE = []
+def sym_wake():
+    """work out the other side while the mouse rests on an object, so the first stroke starts at once"""
+    try:
+        ob = bpy.data.objects.get(SYM_WAKE[0]) if SYM_WAKE else None; SYM_WAKE.clear()
+        if ob and bpy.context.mode == 'OBJECT' and not any(s.st for s in session.POOL.values()): symmetry.tables(bpy.context, P(bpy.context), ob, P(bpy.context).stay, sym_session, sym_ok); redraw()
+    except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
+def lines(pts, col, w):
+    sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'); sh.uniform_float('viewportSize', gpu.state.viewport_get()[2:]); sh.uniform_float('lineWidth', w); sh.uniform_float('color', col); batch_for_shader(sh, 'LINES', {'pos': pts}).draw(sh)
+def sym_preview(c, s, ob, h, stamp, n, two):
+    """show what the brush or stamp will do on the other side"""
+    p = P(c); r = c.region
+    if not symmetry.axes(p) or p.tool in {'PICK', 'SELECT', 'FILL'} or ob is None or h is None or any(k.st for k in session.POOL.values()): return
+    T_ = symmetry.tables(c, p, ob, p.stay, sym_known, sym_ok, True)
+    if T_ is None:
+        if s.W * s.H <= 1 << 20: SYM_WAKE[:] = [ob.name]; bpy.app.timers.is_registered(sym_wake) or bpy.app.timers.register(sym_wake, first_interval=.05)
+        return
+    if stamp is not None: k, w = stamp.shape[:2]; oy, ox = np.nonzero(stamp[..., 3]); x, y = h.x - w // 2 + ox, h.y - k // 2 + oy; col = stamp[oy, ox]
+    else: o = core.brush(n if isinstance(n, int) else 1, p.shape); x, y = h.x + o[:, 0], h.y + o[:, 1]; col = None
+    g = s.geos[ob.name][1]; k = (x >= 0) & (y >= 0) & (x < s.W) & (y < s.H); x, y = x[k], y[k]; col = None if col is None else col[k]
+    if p.inside and not two and g['owner'] is not None and 0 <= h.x < s.W and 0 <= h.y < s.H and h.isl >= 0 and g['owner'][h.y, h.x] == h.isl: k = g['owner'][y, x] == h.isl; x, y = x[k], y[k]; col = None if col is None else col[k]
+    f = y * s.W + x; gpu.state.blend_set('ALPHA')
+    for q, t in T_:
+        z = sym_known(q); d, i = t.of(f)
+        if not len(d) or two and z is not s: continue
+        d, j = np.unique(d, return_index=True); i = i[j]
+        if two:
+            at = lambda v: np.array([r.view2d.view_to_region(a / s.W, b / s.H, clip=False) for a, b in v], float).reshape(-1, 2) + (r.x, r.y); m = np.zeros((s.H + 2, s.W + 2), bool); X, Y = d % s.W, d // s.W; m[Y + 1, X + 1] = True; L = []
+            for dx, dy, a, b in ((-1, 0, (0, 0), (0, 1)), (1, 0, (1, 0), (1, 1)), (0, -1, (0, 0), (1, 0)), (0, 1, (0, 1), (1, 1))): e = ~m[Y + 1 + dy, X + 1 + dx]; u = np.stack([X[e], Y[e]], 1); L.append(np.stack([u + a, u + b], 1))
+            E = at(np.concatenate(L).reshape(-1, 2)); front = np.ones(len(E) // 2, bool)
+        else:
+            G = z.geos[q.name][1]; M = q.matrix_world; rv = c.region_data; PM = np.array(rv.perspective_matrix @ M); V = rv.view_matrix.inverted(); inv = M.inverted_safe(); eye = np.array(inv @ V.translation); back = np.array(inv.to_3x3() @ V.col[2].to_3d())
+            def screen(v): v = v.reshape(-1, 3); w = v @ PM[:3, :3].T + PM[:3, 3]; e = v @ PM[3, :3] + PM[3, 3]; ok = e > 1e-6; e = np.where(ok, e, 1); return np.stack([(w[:, 0] / e * .5 + .5) * r.width + r.x, (w[:, 1] / e * .5 + .5) * r.height + r.y], 1), ok
+            looks = lambda v, i: ((G['N'][i] * ((eye - v) if rv.is_perspective else back)).sum(1) > 0) == (M.determinant() > 0)
+            if col is not None and len(d) <= 16384:
+                v, i3 = symmetry.quads(z, q.name, d); e = looks(v[:, 0], i3); S2, ok = screen(v[e]); S2 = S2.reshape(-1, 4, 2); ok = ok.reshape(-1, 4).all(1) & (S2[..., 0] > r.x).all(1) & (S2[..., 0] < r.x + r.width).all(1) & (S2[..., 1] > r.y).all(1) & (S2[..., 1] < r.y + r.height).all(1)
+                if ok.any(): cc = col[i][e][ok].astype(np.float32) / 255; cc[:, 3] *= p.opacity * .8; sh = gpu.shader.from_builtin('FLAT_COLOR'); batch_for_shader(sh, 'TRIS', {'pos': S2[ok][:, (0, 1, 2, 0, 2, 3)].reshape(-1, 2).astype(np.float32), 'color': np.repeat(cc, 6, 0)}).draw(sh)
+            v, i3 = symmetry.edges(z, q.name, d); front = looks(v[:, 0], i3); E, ok = screen(v); ok = ok.reshape(-1, 2).all(1); E = E.reshape(-1, 2, 2)[ok].reshape(-1, 2); front = front[ok]
+        E = E.reshape(-1, 2, 2); ok = ((E[..., 0] > r.x) & (E[..., 0] < r.x + r.width) & (E[..., 1] > r.y) & (E[..., 1] < r.y + r.height)).all(1)
+        for m, al in ((front & ok, 1.), (~front & ok, .35)):
+            if m.any(): v = E[m].reshape(-1, 2).astype(np.float32); lines(v, (0, 0, 0, .8 * al), 3.5); lines(v, (1, .75, .2, al), 1.5)
+    gpu.state.blend_set('NONE')
+def draw_mirror(c, ob):
+    """the mirror itself, as a thin sheet through the object"""
+    p = P(c); o, R = symmetry.frame(c, p, ob); K = np.array([(ob.matrix_world @ session.Vector(k)) - o for k in ob.bound_box]) @ np.array(R); lo, hi = K.min(0), K.max(0); m = (hi - lo).max() * .08; lo, hi = lo - m, hi + m; gpu.state.blend_set('ALPHA'); gpu.state.depth_test_set('LESS_EQUAL')
+    for i in symmetry.axes(p):
+        a, b = [k for k in range(3) if k != i]; Q = []
+        for u, v in ((lo[a], lo[b]), (hi[a], lo[b]), (hi[a], hi[b]), (lo[a], hi[b])): k = np.zeros(3); k[a], k[b] = u, v; Q.append(tuple(np.array(o) + np.array(R) @ k))
+        col = ((1, .25, .3), (.5, .85, .15), (.25, .55, 1))[i]; f = gpu.shader.from_builtin('UNIFORM_COLOR'); f.bind(); f.uniform_float('color', (*col, .03)); gpu.state.depth_mask_set(False); batch_for_shader(f, 'TRIS', {'pos': [Q[k] for k in (0, 1, 2, 0, 2, 3)]}).draw(f); lines([Q[k] for k in (0, 1, 1, 2, 2, 3, 3, 0)], (*col, .9), 1.5)
+    gpu.state.depth_test_set('NONE'); gpu.state.blend_set('NONE')
 def cursor(c, tool, xy):
     """outline of the pixels under the mouse, or the stamp itself"""
     try:
@@ -848,9 +930,10 @@ def cursor(c, tool, xy):
             finally:
                 for k in s.GEO: setattr(s, k, old[k])
             if look: stamps.ghost(c, a_, *look, rv.perspective_matrix @ M, p.opacity)
+            sym_preview(c, s, ob, h, stamps.turned(p) if p.tool == 'STAMP' else None, n, False)
             if q: pts = [v3.location_3d_to_region_2d(r, c.region_data, M @ session.Vector(k)) for k in q]
         elif a.spaces.active.image == s.img:
-            h = hit_2d(s, r, m)
+            h = hit_2d(s, r, m); sym_preview(c, s, s.ob if s.bvh is not None and s.ob and s.ob.name in s.geos else None, h, stamps.turned(p) if p.tool == 'STAMP' else None, n, True)
             if a_ is not None: stamps.ghost_flat(c, stamps.will_paint(a_, s, h, p), s, h, p); return
             x, y, nx, ny = session.footprint(h, n); pts = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x, y), (x + nx, y), (x + nx, y + ny), (x, y + ny))]
         if pts and all(k is not None for k in pts):
@@ -877,6 +960,7 @@ def draw_3d():
     try:
         c = bpy.context; s = session.S
         if s is None or s.bvh is None or s.ob is None or s.ob != c.active_object or not tool_on(c): return
+        if symmetry.axes(P(c)) and P(c).sym_show: draw_mirror(c, s.ob)
         if s.sel is not None:
             g = s.box_lines(); gpu.matrix.push(); gpu.matrix.multiply_matrix(s.ob.matrix_world); gpu.state.depth_test_set('LESS_EQUAL')
             for col, w in (((0, 0, 0, 1), 5), ((1, .8, .2, 1), 2.5)):
@@ -893,6 +977,7 @@ def label(c, x, y):
     if s is None or s.img is None: return
     t = next(k[1] for k in TOOLS if k[0] == p.tool); w = []
     if p.tool in {'PENCIL', 'ERASER', 'LINE', 'SHADE', 'NORMAL', 'RECT', 'ELLIPSE'}: t += '  %d px' % p.size
+    if symmetry.axes(p): t += '   symmetry ' + ' '.join('XYZ'[i] for i in symmetry.axes(p))
     if s.sel is not None: w.append('painting inside the selection only (Ctrl+D to clear)')
     if p.tool == 'STAMP' and stamps.pixels(p.stamp_id, p) is None: w.append('choose a stamp in the Stamps tab')
     L = s.img.pixel_painter.layers
@@ -931,6 +1016,14 @@ class PP_UL_layers(bpy.types.UIList):
 class Panel: bl_region_type = 'UI'; bl_category = 'Pixel Painter'
 def normal_stamp(p): return p.tool == 'STAMP' and p.use_bump
 def flat_now(c): return c.area is not None and c.area.type == 'VIEW_3D' and c.space_data.shading.type in {'SOLID', 'WIREFRAME'}
+def ui_symmetry(l, p, c):
+    q = l.column(align=True); q.label(text='Symmetry', icon='MOD_MIRROR'); r = q.row(align=True); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True)
+    if not symmetry.axes(p) or stamps.canvas_here(c) is not None: return
+    r = q.row(align=True); r.prop(p, 'sym_center', text=''); r.prop(p, 'sym_show', text='', icon='HIDE_OFF' if p.sym_show else 'HIDE_ON'); ob = c.active_object
+    if ob and ob.type == 'MESH':
+        t = symmetry.tables(c, p, ob, p.stay, sym_known, sym_ok, True)
+        if t is not None:
+            k = max([x.share for _, x in t] or [0]); q.label(text='%d%% of this object has a match' % round(k * 100) if k >= .5 else 'Few spots match: try another center', icon='CHECKMARK' if k >= .5 else 'ERROR')
 def ui_relief(l, p):
     r = l.row(align=True); r.prop(p, 'use_bump', text=''); r = r.row(align=True); r.active = p.use_bump; r.prop(p, 'bump', text='Normal')
     if p.use_bump: l.prop(p, 'relief', text=''); l.prop(p, 'stamp_color')
@@ -975,7 +1068,7 @@ def ui_brush(self, c):
         r = l.row(align=True)
         for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixel_painter.clip', text=n).do = d
         q = l.row(); q.scale_y = 1.2; q.enabled = bool(session.S and session.S.sel is not None); q.operator('pixel_painter.stamp_select', icon='IMAGE_DATA')
-    r = l.row(align=True); r.label(text='Mirror'); r.prop(p, 'mx', toggle=True); r.prop(p, 'my', toggle=True); r.prop(p, 'mz', toggle=True); l.prop(p, 'stay'); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
+    ui_symmetry(l, p, c); l.prop(p, 'stay'); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
 def ui_color(self, c):
     l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
     on = chosen(p)
@@ -1057,7 +1150,8 @@ def unregister():
     global icons
     try: store_all(); forget()
     except Exception: pass
-    for t in (keeper, first, wake):
+    symmetry.CACHE.clear()
+    for t in (keeper, first, wake, sym_wake):
         if bpy.app.timers.is_registered(t): bpy.app.timers.unregister(t)
     for h, f in HANDLERS:
         if f in h: h.remove(f)
