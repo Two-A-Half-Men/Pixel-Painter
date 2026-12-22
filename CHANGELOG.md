@@ -6,6 +6,10 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-22
+### Added
+- The version number at the top of the Stamps tab too
+
 ## [0.9.1] - 2026-12-22
 ### Added
 - The version number next to the name at the top of the panel

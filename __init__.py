@@ -15,6 +15,8 @@ def version():
         with open(os.path.join(os.path.dirname(__file__), 'blender_manifest.toml'), encoding='utf8') as f: return re.search(r'^version\s*=\s*"([^"]+)"', f.read(), re.M).group(1)
     except (OSError, AttributeError): return ''
 VERSION = version()
+for k in stamps.UI:
+    if k.bl_label == 'Stamps': k.bl_label = ('Stamps  ' + VERSION).strip()
 TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
 TRUCK = '''0f2229 17343c 22505a 33717a 559097 8dbcb8  2c3038 4a5058 6f767d 969c9f b9bdbb d9dad3  10141b 1a212b 28323e 3a4855 52636f 7a8b93
 2a1512 4a2318 74361c a04f22 c87533 e09a52  2a2410 5a4a14 94781a c9a227 e8c94a f8e68a  2a0a10 4e0f16 7f1a1c b02a22 d9493a f58a6a'''
