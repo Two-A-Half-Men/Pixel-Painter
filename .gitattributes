@@ -1,0 +1,4 @@
+# Left out of "Code > Download ZIP", so that zip is a clean add-on Blender can install
+dist export-ignore
+.gitignore export-ignore
+.gitattributes export-ignore

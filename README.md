@@ -6,9 +6,13 @@ A Blender add-on for painting pixel art textures directly on low-poly models. Ev
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.7.0.zip`](dist/pixel_painter-0.7.0.zip). Don't unzip it.
-2. In Blender: **Edit > Preferences > Add-ons**, open the arrow menu at the top right, choose **Install from Disk** and pick the zip.
+1. Download [`dist/pixel_painter-0.7.0.zip`](dist/pixel_painter-0.7.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
+
+Updating works the same way: drop the new zip into Blender. Your painting, layers and stamps stay; the undo history starts fresh.
+
+If your browser unzips downloads by itself, turn that off or use the zip from the trash. You can also install through **Edit > Preferences > Get Extensions**, arrow menu at the top right, **Install from Disk**.
 
 ## Quick start
 

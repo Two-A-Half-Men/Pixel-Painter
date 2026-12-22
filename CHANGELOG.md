@@ -5,6 +5,8 @@ All notable changes to Pixel Painter are listed here, newest first. Format based
 When you release an update: raise `version` in `pixel_painter/blender_manifest.toml`, add a section here, and put the new zip in `dist/`.
 
 ## [Unreleased]
+### Changed
+- The zip from GitHub's **Code > Download ZIP** can now be dropped into Blender to install the add-on, like the one in `dist`. For this the source files moved to the top folder of the repository
 
 ## [0.7.0] - 2026-12-22
 ### Added
