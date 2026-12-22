@@ -99,11 +99,19 @@ def store_all():
     for s in list(session.POOL.values()):
         if s.img and s.st is None and s.changed: s.store()
 
+def adopt(s):
+    """the bottom layer takes over the roughness, metallic, emission and normal textures the material already has"""
+    for n, v in maps.layout(s.img, canvas_node).items():
+        if n not in s.mbase: s.absorb(n)
+        elif s.neutral.get(n) == v: continue
+        s.neutral[n] = v
+        if s.st is None: s.compose(n)
+    if s.st is None: s.flush_maps()
 def refresh(self=None, c=None):
     s = session.S
     if session.QUIET[0]: return
     if s and s.img and s.st is None:
-        s.absorb(); s.remember(); s.touch_all(); s.flush(True); redraw()
+        adopt(s); s.absorb(); s.remember(); s.touch_all(); s.flush(True); redraw()
 
 # ---------------------------------------------------------------- data
 class PP_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
@@ -186,10 +194,12 @@ class PP_OT_stroke(bpy.types.Operator):
         self.parts[ob.name] = s; return s
     def extra(self, ob, s):
         """roughness, metallic and emission textures of this object, made when they are missing"""
+        if self.t == 'ERASER': adopt(s)
         if not self.want: return []
         m = next((k.material for k in ob.material_slots if (n := canvas_node(k.material)) and n.image == s.img), None) if ob else None
         if m is None: L, bad = [], ['Roughness, metallic, emission and normals need the texture of the active object']
         else: L, bad = maps.targets(m, canvas_node(m), self.want)
+        if L: adopt(s)
         if bad and not self.told: self.told = True; self.report({'WARNING'}, bad[0])
         return L
     def sessions(self):
@@ -480,7 +490,7 @@ class PP_OT_layer(Base, bpy.types.Operator):
     def execute(self, c):
         s = self.need(c)
         if s is None: return {'CANCELLED'}
-        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; s.absorb(); before = s.state(); session.QUIET[0] = True
+        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; adopt(s); s.absorb(); before = s.state(); session.QUIET[0] = True
         try: r = self.change(s, q, L, i, d)
         finally: session.QUIET[0] = False
         if r is None: return {'CANCELLED'}
@@ -489,7 +499,7 @@ class PP_OT_layer(Base, bpy.types.Operator):
         if d in {'ADD', 'COPY'}:
             src = L[i]; n, v, o, m, uid = src.name, src.visible, src.opacity, src.mode, src.uid; it = s.new_item(q, 'Layer %d' % (len(L) + 1) if d == 'ADD' else n + ' copy')
             if d == 'COPY': it.visible, it.opacity, it.mode = v, o, m
-            s.data[it.uid] = s.data[uid].copy() if d == 'COPY' else np.zeros((s.H, s.W, 4), np.uint8); s.mdata[it.uid] = {n: a.copy() for n, a in s.mdata.get(uid, {}).items()} if d == 'COPY' else {}; L.move(len(L) - 1, i + 1); q.active = i + 1
+            s.data[it.uid] = s.data[uid].copy() if d == 'COPY' else np.zeros((s.H, s.W, 4), np.uint8); s.mdata[it.uid] = {n: a.copy() for n, a in s.mdata.get(uid, {}).items()} if d == 'COPY' else {}; s.root = {n: (*r, it.uid) if d == 'COPY' and uid in r else r for n, r in s.root.items()}; L.move(len(L) - 1, i + 1); q.active = i + 1
         elif d == 'DEL':
             if len(L) < 2: self.report({'INFO'}, 'The last layer stays'); return
             s.data.pop(L[i].uid, None); s.mdata.pop(L[i].uid, None); s.drop_store(L[i]); L.remove(i); q.active = max(i - 1, 0)
@@ -554,12 +564,20 @@ def geo_step(c, s, again):
     if was and new != was: show_image(was, new)
     q = attach(new, next((o for o in obs if canvas_of(o)[1] == new), None)); (q.undo_stack if again else q.redo_stack).append(e); k = q.unsaved; q.touch_all(); q.flush(True); q.unsaved = k
     if session.S is s and q is not s: session.S = q
-    return q.img_name
+    edges(); return q.img_name
 def log_geo(c, s, was, now): s.undo_stack.append(('#geo', was, now, None, session.number())); s.redo_stack.clear(); session.note(s); session.LOG[-1]['pushed'] = True; mark(c)       # the operator itself is a Blender undo step
+def edges():
+    """pieces came or went on a texture: painted relief ends at other edges now"""
+    for q in session.POOL.values():
+        if q.seg is None or q.img is None or q.st is not None or not any(canvas_of(o)[1] == q.img for o in bpy.data.objects if o.type == 'MESH' and o.users_scene): continue
+        q.segment()
+        for n in q.mbase: q.compose(n)
+        q.flush_maps()
 def fresh(c):
     """session for the current UVs, with the padding around every piece brought up to date"""
     s, m = ensure(c)
     if s and s.bvh: s.touch_all(); k = s.unsaved; s.flush(True); s.unsaved = k
+    edges()
     redraw(); return s
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
@@ -671,6 +689,8 @@ def carry(ob, canvas, old, W, H, layers, active, s):
             if im not in new: continue
             m2 = new[im]; w2, h2 = m2.size; z['b|' + m2.name] = mv.move(a, w2, h2, use[im], (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)], im in bumps)
             if n in s.dx: z['d|' + m2.name] = np.zeros(1)
+            z['r|' + m2.name] = np.array([uids.index(u) for u in s.root[n] if u in uids], np.int32)
+            if n in s.neutral: z['u|' + m2.name] = np.array(s.neutral[n], np.uint8)
             if s.relief(n): z['n|' + m2.name] = np.zeros(1)
             for j, q in enumerate(uids):
                 d = s.mdata.get(q, {}).get(n)

@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.7.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.7.2** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.7.1.zip`](dist/pixel_painter-0.7.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixel_painter-0.7.2.zip`](dist/pixel_painter-0.7.2.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -92,6 +92,7 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 - Add, delete, duplicate, reorder, merge down, hide, lock, rename
 - Opacity and blend modes: normal, multiply, screen, add, overlay
 - Roughness, metallic, emission and normals belong to the layer they were painted on: hiding, fading, moving, merging, duplicating, deleting and erasing a layer applies to them too (blend modes only affect color)
+- The material's original roughness, metallic, emission and normal textures belong to the bottom layer, so hiding or deleting **Base** takes them along. A map shared by models with different color textures joins only once you paint on it
 - Saved inside the `.blend`
 - Changes made to the texture in other tools are kept as a separate layer (textures up to 1024 x 1024)
 

@@ -97,12 +97,12 @@ class Hit:
 
 class Session:
     def __init__(s, img, ob):
-        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.anew = []; s.stale = False; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
+        s.geos = {}; s.maps = {}; s.mapflush = {}; s.mapdirty = set(); s.mbase = {}; s.mdata = {}; s.seg = None; s.src = None; s.owners = {}; s.nb = {}; s.dx = set(); s.root = {}; s.neutral = {}; s.anew = []; s.stale = False; s.img_name = img.name; s.W, s.H = img.size; s.ob_name = ob.name if ob else ''; s.undo_stack = []; s.redo_stack = []; s.sel = None; s.last_flush = 0.; s.cost = 0.; s.dirty = None; s.st = None; s.grid = None; s.unsaved = False; s.changed = False
         s.bvh = None; s.owner = None; s.grid_share = None; s.bleed = None; s.load_layers(img); s.out = read(img); s.buf = s.out.astype(np.float32) / 255
         s.load_maps()
         if ob: s.use(ob)
         if s.anew:                                                                              # relief that was moved to new UVs: work it out again with the new edges
-            s.segment()
+            if any(s.relief(n) for n in s.anew): s.segment()
             for n in s.anew: s.compose(n); s.mapflush[n] = s.maps[n]
             s.anew = []; s.touch_all()
             s.flush(True)
@@ -127,7 +127,8 @@ class Session:
             p.layers.clear(); s.data = {}; it = s.new_item(p, 'Base'); s.data[it.uid] = cur.copy(); p.active = 0
         elif p.check and p.check != checksum(cur) and len(p.layers) > 1:          # edited elsewhere since: keep both
             it = s.new_item(p, 'Edited outside'); s.data[it.uid] = cur.copy(); p.active = len(p.layers) - 1
-    # Roughness, metallic and emission are layered like the color: mbase holds each texture as it was before painting,
+    # Roughness, metallic and emission are layered like the color: mbase holds each texture as it was before painting. It belongs to the layers in root
+    # (the bottom layer, and copies of it): when those are hidden or deleted, neutral is what is left.
     # mdata[layer][texture] = 6 channels: value (3) and how much of it covers what lies below (3).
     # Normal maps are different: a layer keeps a height per texel (2 dimensions, whole numbers, UNIT = one texel high), and the slopes between
     # neighbours are worked out from the sum of all visible layers and added to the original normal map.
@@ -141,6 +142,7 @@ class Session:
             i = bpy.data.images.get(n)
             if i is None: continue
             a = read(i)
+            if n not in s.root: s.root[n] = (s.img.pixel_painter.layers[0].uid,)
             if n not in s.mbase or s.mbase[n].shape != a.shape:
                 s.mbase[n] = a.copy(); s.maps[n] = a
                 for d in s.mdata.values(): d.pop(n, None)
@@ -154,6 +156,19 @@ class Session:
     def map_rect(s, n, q):
         """canvas rectangle to rectangle of a texture that may have another size"""
         H, W = s.mbase[n].shape[:2]; return q[0] * W // s.W, q[1] * H // s.H, -(-q[2] * W // s.W), -(-q[3] * H // s.H)
+    FLAT = (128, 128, 255)
+    def bumpy(s, n): return s.neutral.get(n) == s.FLAT or s.relief(n)
+    def ground(s, n, k):
+        """the original texture as far as the layers that own it are visible"""
+        L = [i.opacity for i in s.img.pixel_painter.layers if i.uid in s.root[n] and i.visible and i.opacity > 0]
+        return s.mbase[n][k] if L and max(L) >= 1 else s.fade(n, max(L or [0.]))[k]
+    def fade(s, n, o):
+        b = s.mbase[n].copy(); b[..., :3] = np.rint(b[..., :3] * np.float32(o) + np.array(s.neutral.get(n, s.FLAT if s.relief(n) else (0, 0, 0)), np.float32) * np.float32(1 - o)); return b
+    def whole(s, n, u):
+        """everything a layer that owns the original texture shows, as layer data of its own"""
+        b = s.mbase[n]; d = s.mdata.get(u, {}).get(n); v = b[..., :3].astype(np.float32)
+        if d is not None: a = d[..., 3:] / np.float32(255); v = v * (1 - a) + d[..., :3] * a
+        return np.concatenate([np.rint(v).astype(np.uint8), np.full((*b.shape[:2], 3), 255, np.uint8)], -1)
     def relief(s, n): return any(n in d and d[n].ndim == 2 for d in s.mdata.values())
     def segment(s):
         """which piece every texel belongs to (seg) and where padding gets its slope from (src). Slopes never run across the edge of a piece.
@@ -195,23 +210,33 @@ class Session:
         H, W = s.mbase[n].shape[:2]; q = q or (0, 0, W, H)
         if s.relief(n):
             if s.seg is None: s.segment()
-            a, b = 3 * max(1, round(W / s.W)), 3 * max(1, round(H / s.H)); k = np.s_[max(q[1] - b, 0):q[3] + b, max(q[0] - a, 0):q[2] + a]; new = core.tilt(s.mbase[n][k], s.slopes(n, k), n in s.dx)      # neighbours and padding change too
+            a, b = 3 * max(1, round(W / s.W)), 3 * max(1, round(H / s.H)); k = np.s_[max(q[1] - b, 0):q[3] + b, max(q[0] - a, 0):q[2] + a]; new = core.tilt(s.ground(n, k), s.slopes(n, k), n in s.dx)      # neighbours and padding change too
             if not np.array_equal(new, s.maps[n][k]): s.maps[n][k] = new; s.mapflush[n] = s.maps[n]
             return
-        x0, y0, x1, y1 = q; k = np.s_[y0:y1, x0:x1]; o = s.mbase[n][k].astype(np.float32); any_ = np.zeros(o.shape[:2], bool)
+        x0, y0, x1, y1 = q; k = np.s_[y0:y1, x0:x1]; o = s.mbase[n][k].astype(np.float32); any_ = np.zeros(o.shape[:2], bool); own = s.root[n]; base = o[..., :3].copy(); o[..., :3] = s.neutral.get(n, (0, 0, 0))
         for i in s.img.pixel_painter.layers:
             d = s.mdata.get(i.uid, {}).get(n)
-            if d is None or not i.visible or i.opacity <= 0: continue
+            if not i.visible or i.opacity <= 0: continue
+            if i.uid in own:
+                t = base
+                if d is not None: a = d[k][..., 3:] / np.float32(255); t = t * (1 - a) + d[k][..., :3] * a; any_ |= (d[k][..., 3:] > 0).any(-1)
+                o[..., :3] = t if i.opacity >= 1 else o[..., :3] * (1 - i.opacity) + t * i.opacity
+                continue
+            if d is None: continue
             v = d[k].astype(np.float32); a = v[..., 3:] / 255 * i.opacity; o[..., :3] = o[..., :3] * (1 - a) + v[..., :3] * a; any_ |= (d[k][..., 3:] > 0).any(-1)
         o[any_, 3] = 255; new = np.rint(o).astype(np.uint8)
         if not np.array_equal(new, s.maps[n][k]): s.maps[n][k] = new; s.mapflush[n] = s.maps[n]
     def merge_maps(s, a, va, oa, b, ob):
         """layer b (opacity ob) down into a (visible va, opacity oa); the result looks the same at full opacity"""
         A, B, out = s.mdata.get(a, {}), s.mdata.get(b, {}), {}
-        for n in set(A) | set(B):
-            H, W = s.mbase[n].shape[:2]
-            if s.relief(n): z = np.zeros((H, W), np.int16); out[n] = np.rint(np.clip(A.get(n, z) * (oa if va else 0.) + B.get(n, z) * float(ob), -32000, 32000)).astype(np.int16); continue
-            z = np.zeros((H, W, 6), np.uint8); p, q = A.get(n, z).astype(np.float32), B.get(n, z).astype(np.float32); ca, cb = p[..., 3:] / 255 * (oa if va else 0), q[..., 3:] / 255 * ob; c = cb + ca * (1 - cb)
+        for n in {*A, *B} | {n for n, r in s.root.items() if a in r or b in r}:
+            H, W = s.mbase[n].shape[:2]; r = s.root[n]; rest = tuple(u for u in r if u not in (a, b)); ka = oa if va else 0.
+            if s.bumpy(n):
+                o = max(ka if a in r else 0., ob if b in r else 0.); s.root[n] = (*rest, a) if o > 0 else rest
+                if 0 < o < 1: s.mbase[n] = s.fade(n, o)
+                if n not in A and n not in B: continue
+                z = np.zeros((H, W), np.int16); out[n] = np.rint(np.clip(A.get(n, z) * (oa if va else 0.) + B.get(n, z) * float(ob), -32000, 32000)).astype(np.int16); continue
+            z = np.zeros((H, W, 6), np.uint8); keep = a in r and ka >= 1; p, q = (s.whole(n, a) if a in r and not keep else A.get(n, z)).astype(np.float32), (s.whole(n, b) if b in r else B.get(n, z)).astype(np.float32); s.root[n] = (*rest, a) if keep else rest; ca, cb = p[..., 3:] / 255 * (oa if va else 0), q[..., 3:] / 255 * ob; c = cb + ca * (1 - cb)
             out[n] = np.rint(np.concatenate([(q[..., :3] * cb + p[..., :3] * ca * (1 - cb)) / np.maximum(c, 1e-6), c * 255], -1)).clip(0, 255).astype(np.uint8)
         s.mdata[a] = out; s.mdata.pop(b, None)
     def pack_maps(s):
@@ -223,10 +248,13 @@ class Session:
                 if used(a): z['l|%d|%s' % (k, n)] = a
         if s.seg is not None: z['s|seg'] = s.seg; z['s|src'] = s.src - np.arange(len(s.src), dtype=np.int32)
         for n in s.dx: z['d|' + n] = np.zeros(1)
+        for n in s.mbase:
+            z['r|' + n] = np.array([L.index(u) for u in s.root[n] if u in L], np.int32)
+            if n in s.neutral: z['u|' + n] = np.array(s.neutral[n], np.uint8)
         return pack(z)
     def load_maps(s):
         """read them back. Layers are found by their place in the list"""
-        s.mbase, s.mdata, s.maps, s.dx, s.anew = {}, {}, {}, set(), []; b = s.img.get('pixel_painter_maps')
+        s.mbase, s.mdata, s.maps, s.dx, s.anew, s.root, s.neutral = {}, {}, {}, set(), [], {}, {}; b = s.img.get('pixel_painter_maps')
         if not b: return
         try:
             z = unpack(b); L = [i.uid for i in s.img.pixel_painter.layers]
@@ -239,6 +267,10 @@ class Session:
                     if n in s.mbase and int(i) < len(L) and z[k].shape in ((*s.mbase[n].shape[:2], 6), s.mbase[n].shape[:2]): s.mdata.setdefault(L[int(i)], {})[n] = z[k]
                 elif k[0] == 'd' and k[2:] in s.mbase: s.dx.add(k[2:])
                 elif k[0] == 'n' and k[2:] in s.mbase: s.anew.append(k[2:])
+                elif k[0] == 'r' and k[2:] in s.mbase: s.root[k[2:]] = tuple(L[i] for i in z[k] if i < len(L))
+                elif k[0] == 'u' and k[2:] in s.mbase: s.neutral[k[2:]] = tuple(int(v) for v in z[k])
+            for n in s.mbase:
+                if n not in s.root: s.root[n] = (L[0],); s.anew += [n] if n not in s.anew else []                 # written before 0.7.2: the original belonged to no layer
             if 's|seg' in z.files and z['s|seg'].shape == (s.H, s.W): s.seg = z['s|seg']; s.src = z['s|src'] + np.arange(s.H * s.W, dtype=np.int32)
         except Exception as x: print('Pixel Painter: could not read the layered maps:', x); s.mbase, s.mdata, s.anew = {}, {}, []; return
         for n in s.mbase:
@@ -269,7 +301,7 @@ class Session:
                 for k, v in m.items(): setattr(it, k, v)
             p.active = min(s.meta_active, len(p.layers) - 1)
         finally: QUIET[0] = was
-    def state(s): s.remember(); return [dict(m) for m in s.meta], s.meta_active, dict(s.data), {u: dict(d) for u, d in s.mdata.items()}      # arrays are shared on purpose: undoing the strokes first brings them back
+    def state(s): s.remember(); return [dict(m) for m in s.meta], s.meta_active, dict(s.data), {u: dict(d) for u, d in s.mdata.items()}, dict(s.root), dict(s.mbase)      # arrays are shared on purpose: undoing the strokes first brings them back
     def log_layers(s, before):
         """make a change to the layer list one undo step"""
         s.undo_stack.append(('#lay', before, s.state(), None, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); note(s)
@@ -428,19 +460,24 @@ class Session:
         s.restore(); it = s.item()
         if it.locked or not it.visible: return False
         s.remember(); s.st = dict(uid=it.uid, before=s.cur.copy(), mask=np.zeros((s.H, s.W), bool), color=np.array(color, np.uint8), erase=erase, op=opacity, pat=pat, lock=lock, shade=shade, pal=pal, inside=keep_inside, r=None, paint=paint, maps=[], ink=None)
-        new = []
+        new, fresh = [], []
         for n, ch, ink, v in maps:
             if bpy.data.images.get(n) is None: continue
+            if n not in s.mbase: fresh.append(n)
             k = next((k for k in s.st['maps'] if k['name'] == n), None)
             if k is None: s.absorb(n); a = s.map_entry(it.uid, n, ch == 'RELIEF'); k = dict(name=n, before=a.copy(), now=a, sets=[]); s.st['maps'].append(k)
             if ch == 'RELIEF':
-                k['lift'] = v; (s.dx.add if ink else s.dx.discard)(n)
+                k['lift'] = v; s.neutral[n] = s.FLAT; (s.dx.add if ink else s.dx.discard)(n)
                 if n not in new: new.append(n)
-            else: k['sets'].append((ch, ink, v))
+            else: k['sets'].append((ch, ink, v)); s.neutral.setdefault(n, (0, 0, 0) if ink else (255, 128, 0) if len(ch) == 1 else (128,) * 3)
         if new and s.seg is None: s.segment()
+        for n in fresh: s.compose(n)
+        s.flush_maps()
         if erase:                                                                               # erasing a layer also takes away the shine and glow painted on it
+            for n in s.mbase:                                                                       # on the layer that owns the original texture, that goes as well
+                if it.uid in s.root[n] and not s.bumpy(n): s.map_entry(it.uid, n)
             for n, a in s.mdata.get(it.uid, {}).items():
-                if bpy.data.images.get(n) and used(a): s.absorb(n); s.st['maps'].append(dict(name=n, before=a.copy(), now=a, sets=None))
+                if bpy.data.images.get(n) and (used(a) or it.uid in s.root[n]): s.absorb(n); s.st['maps'].append(dict(name=n, before=a.copy(), now=a, sets=None))
         if s.st['maps']: s.st['ink'] = np.zeros((s.H, s.W, 4), np.uint8)
         return True
     def map_update(s, q):
@@ -451,7 +488,9 @@ class Session:
             ink = t['ink'][yy][:, xx].astype(np.float32); a = ink[..., 3] / 255 * t['mask'][yy][:, xx]; o = B[v0:v1, u0:u1].astype(np.float32)
             if B.ndim == 2:
                 o = o * (1 - a) if k['sets'] is None else np.where(a > 0, np.clip(o + s.height(k['lift'], ink, a), -core.LIMIT, core.LIMIT), o); A[v0:v1, u0:u1] = np.rint(o).astype(np.int16); s.compose(k['name'], R); continue
-            if k['sets'] is None: o[..., 3:] *= (1 - a)[..., None]
+            if k['sets'] is None and t['uid'] in s.root[k['name']]:
+                c = o[..., 3:] / 255; cov = a[..., None] + c * (1 - a[..., None]); o[..., :3] = (np.array(s.neutral.get(k['name'], (0, 0, 0)), np.float32) * a[..., None] + o[..., :3] * c * (1 - a[..., None])) / np.maximum(cov, 1e-6); o[..., 3:] = cov * 255
+            elif k['sets'] is None: o[..., 3:] *= (1 - a)[..., None]
             for ch, color, v in k['sets'] or ():
                 for c in ch: under = o[..., 3 + c] / 255 * (1 - a); cov = a + under; o[..., c] = ((ink[..., c] * v if color else 255 * v) * a + o[..., c] * under) / np.maximum(cov, 1e-6); o[..., 3 + c] = cov * 255
             A[v0:v1, u0:u1] = np.rint(o).clip(0, 255).astype(np.uint8); s.compose(k['name'], R)
@@ -524,10 +563,11 @@ class Session:
             if a[-1][0] == '#geo': return 'GEO'                                                 # a UV change: the operator swaps meshes, materials and session
             e = a.pop()
             if e[0] == '#lay':
-                m, act, data, maps = e[k - 1]; now = s.state(); e = (e[0], e[1], now, None, e[-1]) if k == 2 else (e[0], now, e[2], None, e[-1])      # opacity or names changed since: redo brings them back
+                m, act, data, maps, *more = e[k - 1]; now = s.state(); e = (e[0], e[1], now, None, e[-1]) if k == 2 else (e[0], now, e[2], None, e[-1])      # opacity or names changed since: redo brings them back
                 for i in (s.img.pixel_painter.layers if s.img else ()):
                     if i.uid not in data: s.drop_store(i)                                       # no hidden leftovers in the file
                 s.meta = [dict(q) for q in m]; s.meta_active = act; s.data = dict(data); s.mdata = {u: dict(d) for u, d in maps.items()}; b.append(e)
+                r, o = more if more else ({}, {}); s.mbase = {**s.mbase, **o}; s.root = {n: r.get(n, (m[0]['uid'],)) for n in s.mbase}      # a map that came in later belonged to the bottom layer then
                 if s.img: s.restore(True); s.touch_all(); s.flush(True)
                 return True
             if e[0] in s.data:

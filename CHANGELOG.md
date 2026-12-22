@@ -6,6 +6,12 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-22
+### Fixed
+- Every layer now holds its own roughness, metallic, emission and normals, including Base: the textures the material came with belong to it. Before, they kept showing when Base was hidden
+- Fading, deleting, merging, duplicating, moving and erasing on Base now include those textures
+- Painted normals next to a piece that moved to another texture are refreshed at once
+
 ## [0.7.1] - 2026-12-22
 ### Added
 - Remove button for single palette colors, and a highlight on the chosen swatch. Add puts the last removed color back in its old place

@@ -86,6 +86,22 @@ def targets(mat, node, want):
         if k == 'bump': out.append((f[k][0].name, 'RELIEF', getattr(bump_input(shader(mat))[1], 'convention', 'OPENGL') == 'DIRECTX', want[k] if isinstance(want[k], tuple) else (want[k], 'SHAPE', 0, 0)))
         else: out.append((f[k][0].name, f[k][1], k == 'emit', float(want[k])))
     return out, [v for v in f.values() if isinstance(v, str)]
+def layout(canvas, node_of):
+    """every map that goes with this color texture: {image name: color of a texel where nothing is painted}. Maps shared with another color texture are left out"""
+    out = {}; other = set(); done = set()
+    for ob in bpy.data.objects:
+        if ob.type != 'MESH' or not ob.users_scene: continue
+        for m in (k.material for k in ob.material_slots):
+            if m is None or m.name in done or m.library: continue
+            done.add(m.name); n = node_of(m)
+            if n is None: continue
+            if n.image != canvas: other |= {k.image.name for k in m.node_tree.nodes if k.type == 'TEX_IMAGE' and k.image}; continue
+            for k, _, _ in ALL:
+                f = find(m, k, canvas)
+                if not isinstance(f, tuple): continue
+                c = out.setdefault(f[0].name, [255, 255, 255]); v = dict(rough=(128,) * 3, metal=(0,) * 3, emit=(0,) * 3, bump=(128, 128, 255))[k]
+                for i in f[1]: c[i] = v[i]
+    return {n: tuple(c) for n, c in out.items() if n not in other}
 def used_by(ob, canvas, node_of):
     """images of all these maps that this object really has"""
     out = []
