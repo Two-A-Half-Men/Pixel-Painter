@@ -6,6 +6,10 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-22
+### Added
+- **Separate**: gives a duplicated object its own copy of the texture, with all layers, roughness, metallic, emission and normals. The panel now shows when a texture is shared with other objects
+
 ## [0.13.1] - 2026-12-22
 ### Changed
 - Removed the add-on's former name from the text

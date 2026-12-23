@@ -6,11 +6,11 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.13.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.14.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.13.1.zip`](dist/pixelation_station-0.13.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.14.0.zip`](dist/pixelation_station-0.14.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
@@ -123,6 +123,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 | Pixels look shuffled or broken up | Another choice under **Pieces** (step 1) |
 | Pixels drift diagonally around a ring | **Follow the faces** |
 | Some pixels are badly stretched | **Auto Seams** with **Even pixels** instead of Follow the faces |
+| Painting one copy also changes the other | Select the copy and press **Separate** at the top of the panel |
 | The grid is off center | **Middle** > **Between two pixels**, with My seams or Follow the faces |
 | Auto Seams makes lots of tiny pieces | Some faces are flipped. In Edit Mode, select all and press **Shift+N** |
 | Roughness, glow or relief don't show | Turn off **Flat View** and use Material Preview or Rendered |
@@ -210,6 +211,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 - Roughness, metallic, emission and normals belong to the layer they were painted on: hiding, fading, moving, merging, duplicating, deleting and erasing a layer applies to them too (blend modes only affect color)
 - The material's original roughness, metallic, emission and normal textures belong to the bottom layer, so hiding or deleting **Base** takes them along. A map shared by models with different color textures joins only once you paint on it
 - New layers start fully transparent, and empty pixels show as see-through on the model. For this the texture's alpha is connected to the material only while something is empty; materials with their own alpha setup are left alone
+- **Separate** gives a duplicated object its own copy of the texture with all its layers and maps, so painting one no longer changes the other. The panel shows when a texture is shared
 - Saved inside the `.blend`, and they come along when you append or duplicate a model
 - Changes made to the texture in other tools are kept as a separate layer (textures up to 1024 x 1024)
 

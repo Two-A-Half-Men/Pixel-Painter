@@ -770,9 +770,12 @@ class PXS_OT_flow(UVOp, bpy.types.Operator):
         W, H, n, cnt = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); wish(ob, new, [k, q[1] if q else 15., 'WHOLE', 'FLOW']); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved = True
         self.report({'INFO'}, '%d faces lined up on a %d x %d texture%s' % (cnt, W, H, more)); return {'FINISHED'}
-def carry(ob, canvas, old, W, H, layers, active, s):
-    """copies of the object's materials and textures, rearranged to fit its new UVs"""
-    uids = [i.uid for i in canvas.pixelation_station.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
+class Same:
+    """stands in for unwrap.Mover when nothing has to move: every pixel stays where it is, also the ones this object does not use"""
+    def move(self, a, W, H, mats, fill, normal=False): return a.copy()
+def carry(ob, canvas, old, W, H, layers, active, s, tag='unwrapped'):
+    """copies of the object's materials and textures, rearranged to fit its new UVs. Without old UVs they are exact copies"""
+    uids = [i.uid for i in canvas.pixelation_station.layers]; mv = unwrap.Mover(ob.data, old) if old is not None else Same(); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
     for i, m in enumerate(slots):
         for n in (m.node_tree.nodes if m and m.node_tree else ()):
             if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
@@ -790,7 +793,7 @@ def carry(ob, canvas, old, W, H, layers, active, s):
                 elif not k.type.startswith('BSDF'): todo += [l.to_node for o in k.outputs for l in o.links]
     new = {}
     def fresh_name(n, pool):
-        n = re.sub(r'\.\d{3}$', '', n); b, x = os.path.splitext(n); b, x = (b, x) if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else (n, ''); b = re.sub(r'_unwrapped(_\d+)?$', '', b) + '_unwrapped'; k = b + x; i = 2
+        n = re.sub(r'\.\d{3}$', '', n); b, x = os.path.splitext(n); b, x = (b, x) if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else (n, ''); b = re.sub(r'_%s(_\d+)?$' % tag, '', b) + '_' + tag; k = b + x; i = 2
         while k in pool: k = '%s_%d%s' % (b, i, x); i += 1
         return k
     for im, ids in use.items():
@@ -821,11 +824,37 @@ def carry(ob, canvas, old, W, H, layers, active, s):
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
-            m.use_fake_user = True; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name, bpy.data.materials)
+            m.use_fake_user |= old is not None; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name, bpy.data.materials)
             for n in c.node_tree.nodes:
                 if n.type == 'TEX_IMAGE' and n.image in new: n.image = new[n.image]
         ob.material_slots[i].material = mats[m]
+    if old is None: return k, '. %d textures copied' % len(new) + ('. %d could not be copied and stay shared' % bad if bad else '')
     return k, '. %d textures moved along' % len(new) + ('. %d could not be moved' % bad if bad else '')
+
+def sharers(ob, img):
+    """the other objects that show the same color texture"""
+    if ob is None or img is None or ob.type != 'MESH': return []
+    ms = {k.material for k in ob.material_slots if k.material}
+    if ob.data.users < 2 and all(m.users < 2 for m in ms) and img.users < 2: return []             # the usual case: nothing to look for
+    return [o for o in bpy.data.objects if o.type == 'MESH' and o != ob and o.users_scene and canvas_of(o)[1] == img]
+class PXS_OT_separate(UVOp, bpy.types.Operator):
+    """Give this object its own copy of the texture, with all layers, roughness, metallic, emission and normals. The other objects keep the one they have"""
+    bl_idname = 'pixelation_station.separate'; bl_label = 'Separate Texture'
+    def run(self, c, ed):
+        ob, node, img = active_canvas(c)
+        if img is None: self.report({'ERROR'}, 'No texture here yet: use Quick Setup'); return {'CANCELLED'}
+        L = sharers(ob, img)
+        if not L: self.report({'INFO'}, 'This object already has its own texture'); return {'CANCELLED'}
+        s, m = ensure(c)
+        if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
+        s.flush(True); was = geo_state([ob], img); w, h = img.size; own = img.get('pixelation_station_unwrap')
+        if ob.data.users > 1: ob.data = ob.data.copy()                                             # a linked duplicate: its materials hang on the shared mesh
+        layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, None, w, h, layers, active, s, 'copy'); show_image(img, new)
+        try: k = json.loads(own or ''); wish(ob, new, k[1:])
+        except (ValueError, TypeError): pass
+        s = fresh(c)
+        if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved = True
+        self.report({'INFO'}, '%s now has its own texture: %s%s' % (ob.name, new.name, more)); return {'FINISHED'}
 
 class PXS_OT_save(bpy.types.Operator, ExportHelper):
     """Write the finished texture to a PNG. Shift+click to choose a different file"""
@@ -1119,6 +1148,8 @@ def ui_main(self, c):
     if img and img.pixelation_station.stamp_on: stamps.ui_canvas(l, img); return
     r = l.row(); r.scale_y = 1.4; r.operator('pixelation_station.start', icon='BRUSH_DATA')
     if img: l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE')
+    q = sharers(ob, img)
+    if q: r = l.row(align=True); r.label(text='Shared by %d' % (len(q) + 1), icon='LINKED'); r.operator('pixelation_station.separate', text='Separate', icon='UNLINKED')
     else: l.label(text='No color texture on this object', icon='INFO')
     r = l.row(align=True); r.operator('pixelation_station.setup', icon='MOD_UVPROJECT'); r.operator('pixelation_station.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
     r = l.row(align=True); r.operator('pixelation_station.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
@@ -1227,7 +1258,7 @@ def first():
     except Exception: ERR.append(traceback.format_exc())
     take_over(); default_palette(); stamps.load(True); redraw()
 
-CLASSES = [PXS_Color, PXS_Ref, PXS_Layer, PXS_Image, PXS_Scene, PXS_OT_stroke, PXS_OT_tool, PXS_OT_undo, PXS_OT_size, PXS_OT_swap, PXS_OT_swatch, PXS_OT_palette, PXS_OT_load, PXS_OT_save_pal, PXS_OT_clip, PXS_OT_layer, PXS_OT_setup, PXS_OT_snap, PXS_OT_unwrap, PXS_OT_seams, PXS_OT_flow, PXS_OT_save, PXS_OT_flat, PXS_OT_see, PXS_OT_stamp_normals, PXS_OT_start, PXS_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PXS_Color, PXS_Ref, PXS_Layer, PXS_Image, PXS_Scene, PXS_OT_stroke, PXS_OT_tool, PXS_OT_undo, PXS_OT_size, PXS_OT_swap, PXS_OT_swatch, PXS_OT_palette, PXS_OT_load, PXS_OT_save_pal, PXS_OT_clip, PXS_OT_layer, PXS_OT_setup, PXS_OT_snap, PXS_OT_unwrap, PXS_OT_seams, PXS_OT_flow, PXS_OT_separate, PXS_OT_save, PXS_OT_flat, PXS_OT_see, PXS_OT_stamp_normals, PXS_OT_start, PXS_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():
