@@ -6,6 +6,12 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-22
+### Fixed
+- The panel said "No color texture on this object" on objects that have one
+### Changed
+- The Separate button is always visible, and greyed out when the texture is not shared
+
 ## [0.14.0] - 2026-12-22
 ### Added
 - **Separate**: gives a duplicated object its own copy of the texture, with all layers, roughness, metallic, emission and normals. The panel now shows when a texture is shared with other objects

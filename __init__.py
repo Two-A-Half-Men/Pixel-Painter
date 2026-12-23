@@ -1147,9 +1147,9 @@ def ui_main(self, c):
     if c.area.type == 'IMAGE_EDITOR' and c.space_data.image: img = c.space_data.image
     if img and img.pixelation_station.stamp_on: stamps.ui_canvas(l, img); return
     r = l.row(); r.scale_y = 1.4; r.operator('pixelation_station.start', icon='BRUSH_DATA')
-    if img: l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE')
-    q = sharers(ob, img)
-    if q: r = l.row(align=True); r.label(text='Shared by %d' % (len(q) + 1), icon='LINKED'); r.operator('pixelation_station.separate', text='Separate', icon='UNLINKED')
+    if img:
+        l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE'); n = len(sharers(ob, img)) if node and node.image == img else 0
+        r = l.row(align=True); r.label(text='Shared by %d' % (n + 1) if n else 'Not shared', icon='LINKED' if n else 'CHECKMARK'); q = r.row(align=True); q.enabled = n > 0; q.operator('pixelation_station.separate', text='Separate', icon='UNLINKED')
     else: l.label(text='No color texture on this object', icon='INFO')
     r = l.row(align=True); r.operator('pixelation_station.setup', icon='MOD_UVPROJECT'); r.operator('pixelation_station.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
     r = l.row(align=True); r.operator('pixelation_station.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')

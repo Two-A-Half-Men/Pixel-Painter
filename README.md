@@ -6,11 +6,11 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.14.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.14.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.14.0.zip`](dist/pixelation_station-0.14.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.14.1.zip`](dist/pixelation_station-0.14.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
