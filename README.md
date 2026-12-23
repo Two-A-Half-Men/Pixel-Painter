@@ -2,7 +2,7 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.13.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.13.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md) | [Support](#support)
 
 ## Install
 
@@ -265,6 +265,14 @@ From this folder:
 ```
 blender --command extension build --output-dir dist
 ```
+
+## Support
+
+Pixelation Station is free. If it helps you, you can support its development with a tip of any size. A PayPal account isn't required if card payment is offered in your country.
+
+[**Donate with PayPal**](https://www.paypal.com/donate/?business=8H63BATWDPTWC&no_recurring=0&item_name=Supports%20development%20of%20Pixelation%20Station%2C%20a%20free%20Blender%20add-on.%20Anything%20is%20very%20much%20appreciated%21&currency_code=USD)
+
+Tips are not tax-deductible and don't unlock extra features. Bug reports and ideas help too.
 
 ## License
 
