@@ -2,11 +2,11 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.10.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.11.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixel_painter-0.10.0.zip`](dist/pixel_painter-0.10.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixel_painter-0.11.0.zip`](dist/pixel_painter-0.11.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixel Painter** tab.
 
@@ -113,6 +113,7 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 - **Snap to Grid** lines UVs up with the texture's pixels: every corner, or whole pieces that keep their shape
 - Snaps all selected models, or only the selected faces in Edit Mode
 - **Pixel size** when unwrapping: *Exact size* gives every pixel exactly the pixels per meter you type; *Fit whole pixels* stretches each piece a little for clean edges
+- **Follow the faces**: for rings, tubes, balls and other models made of neat rows of four-sided faces. Pixels run straight along the rows; they get a little narrower where the model does, like on the inside of a ring
 - **Auto Seams** marks good seams for you on round and odd shapes (up to 20,000 faces): few cuts, away from the front, mirrored on symmetric models. Then use Pixel Unwrap with *My seams*
 - **Middle** when unwrapping with *My seams*: the center line of a symmetric model lands exactly between two pixels, or through one, and both sides get mirrored grids
 - **Line Up Pixels** makes rows and columns run straight across dents and folds: bent areas become one connected piece with whole pixels in every patch, while flat pieces keep every pixel. Works on all bent areas, or only the selected faces in Edit Mode, and your painting, layers and maps move along

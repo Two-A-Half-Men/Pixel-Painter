@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pixel-aligned unwrap: every flat area becomes one straight chart on whole texels."""
-import bpy, bmesh, math, numpy as np
+import bpy, bmesh, heapq, math, numpy as np
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 from . import core
@@ -168,10 +168,14 @@ def middle_line(me, mir, fs, L, vi, X, q, k0):
 def turn(q, t): c, s = math.cos(t), math.sin(t); return q @ np.array(((c, s), (-s, c)))
 def quarter(t): return (t + math.pi / 4) % (math.pi / 2) - math.pi / 4                           # smallest turn that ends level or upright
 
+def reflection(q, o):
+    """is the flat piece itself the same on both sides, or was it cut open on one side only?"""
+    a = q - q.mean(0); b = a[o]; A = b.T @ a; f = math.atan2(A[0, 1] + A[1, 0], A[0, 0] - A[1, 1]); c, s = math.cos(f), math.sin(f); return bool(np.percentile(np.abs(b - a @ np.array(((c, s), (s, -c)))).max(1), 98) < max(.6, .04 * float(np.ptp(a, axis=0).max())))
+
 def center(me, mir, fs, ls, q, snap, half, L, vi, X):
     """put the middle of the model exactly between two pixels (half = 0) or through the middle of one (half = .5). Returns the points and size of the piece, or None when the middle does not run through it"""
     lp = mir[2]; k0 = {int(l): i for i, l in enumerate(ls)}; other = [k0.get(int(lp[l]), -1) for l in ls]
-    if min(other) >= 0:                                                                          # the piece is its own mirror image
+    if min(other) >= 0 and reflection(q, np.array(other)):                                # the piece is its own mirror image
         o = np.array(other); c = q.mean(0); a = q - c; b = a[o]; A = b.T @ a; f = math.atan2(A[0, 1] + A[1, 0], A[0, 0] - A[1, 1]); t = quarter(-f / 2); a = turn(a, t); ax = 0 if math.cos(f + 2 * t) < 0 else 1; sg = np.array((-1, 1) if ax == 0 else (1, -1))
         d = a - a[o] * sg; a[:, ax] -= d[:, ax].mean() / 2; a = (a + a[o] * sg) / 2; s = a.max(0) - a.min(0); r = np.maximum(np.floor(s + .5) if snap else np.ceil(s - 1e-4), 1); h = s[ax] / 2
         n = max(np.floor(h - half + .5) if snap else np.ceil(h - half - 1e-4), 0 if half else 1) + half
@@ -200,10 +204,84 @@ def blender_unwrap(ob):
     me.polygons.foreach_set('hide', hid); me.polygons.foreach_set('select', sel)
     for k, a in zip((me.vertices, me.edges), picks): k.foreach_set('select', a)
 
-def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0.):
+def regular(me):
+    """is this mesh made of neat rows of four-sided faces, like a ring, a tube or a ball?"""
+    n = len(me.polygons)
+    if n < 12 or n > 200000: return False
+    k = np.empty(n, np.int32); me.polygons.foreach_get('loop_total', k)
+    if (k == 4).mean() < .85: return False
+    v = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', v); e = np.empty(len(me.loops), np.int32); me.loops.foreach_get('edge_index', e); ne = np.bincount(e, minlength=len(me.edges)); ed = np.empty(len(me.edges) * 2, np.int32); me.edges.foreach_get('vertices', ed); ed = ed.reshape(-1, 2)
+    if not len(ed) or (ne > 2).any(): return False
+    inner = np.ones(len(me.vertices), bool); inner[ed[ne < 2].ravel()] = False; deg = np.bincount(ed.ravel(), minlength=len(me.vertices)); return bool(inner.sum()) and bool((deg[inner] != 4).mean() <= .04)
+
+def rows(ob, wide=2.4):
+    """lay every patch of four-sided faces out as a straight grid, so the pixels run along the rows of faces. Everything else gets auto seams"""
+    from . import seams
+    me = ob.data; m = seams.Mesh(ob); mir = m.mir; size = max(float(np.ptp(m.lo, axis=0).max()), 1e-9); left = {f for f in range(m.nf) if len(m.L[f]) == 4 and m.fa[f] > 1e-12}; cen = np.array([m.lo[m.v[l]].mean(0) for l in m.L]); nor = np.array([p.normal for p in me.polygons]).reshape(-1, 3); mid = mir[1] if mir and mir[0] == 0 else float(m.lo[:, 0].min() + m.lo[:, 0].max()) / 2
+    good = -nor[:, 1] - (2 * cen[:, 1] + 2 * abs(cen[:, 0] - mid) + .5 * abs(cen[:, 2] - float(m.lo[:, 2].min() + m.lo[:, 2].max()) / 2)) / size; order = sorted(left, key=lambda f: -round(float(good[f]), 5)); patches = []; side = ((0, -1), (1, 0), (0, 1), (-1, 0)); ln = m.len.tolist(); tw = m.tw; L = m.L; F = m.f; up = m.co[:, 2]
+    def lay(start):
+        l = L[start]; best = max(range(4), key=lambda r: (sum(up[m.v[l[k]]] * (1 if (k + r) % 4 > 1 else -1) for k in range(4)), -r)); heap = []; at = {}; cell = {}
+        def reach(f, i, j, r, d): heapq.heappush(heap, (d, j, i, f, r))
+        reach(start, 0, 0, best, 0)
+        for k in range(4):                                                                        # begin on both sides of the middle at once
+            t = tw[l[k]]
+            if t >= 0 and mir and m.mh[l[k]] == t and F[t] in left: c = (k + best) % 4; reach(F[t], side[c][0], side[c][1], ((c + 2) - (t - L[F[t]][0])) % 4, 0)
+        while heap:
+            d, j, i, f, r = heapq.heappop(heap)
+            if f in at or (i, j) in cell: continue
+            at[f] = (i, j, r); cell[i, j] = f
+            for k in range(4):
+                t = tw[L[f][k]]
+                if t >= 0 and F[t] in left and F[t] not in at: c = (k + r) % 4; reach(F[t], i + side[c][0], j + side[c][1], (c + 2 - (t - L[F[t]][0])) % 4, d + 1)
+        return at
+    def spans(at):
+        A = {}, {}
+        for f, (i, j, r) in at.items():
+            h = [ln[L[f][(c - r) % 4]] for c in range(4)]; A[0].setdefault(i, []).append((h[0] + h[2]) / 2); A[1].setdefault(j, []).append((h[1] + h[3]) / 2)
+        return [{k: float(np.mean(v)) for k, v in a.items()} for a in A], [{k: float(np.median(v)) for k, v in a.items()} for a in A]
+    for start in order:
+        if start not in left: continue
+        at = lay(start)
+        for _ in range(6):                                                                        # faces that would be squeezed too much start a patch of their own
+            med = spans(at)[1]; keep = {start}
+            for f, (i, j, r) in at.items():
+                h = [ln[L[f][(c - r) % 4]] for c in range(4)]; a, b = (h[0] + h[2]) / 2 / max(med[0][i], 1e-12), (h[1] + h[3]) / 2 / max(med[1][j], 1e-12)
+                if 1 / wide <= a <= wide and 1 / wide <= b <= wide: keep.add(f)
+            seen = {start}; st = [start]
+            while st:
+                f = st.pop(); i, j, r = at[f]
+                for k in range(4):
+                    t = tw[L[f][k]]; c = (k + r) % 4
+                    if t >= 0 and F[t] in keep and F[t] not in seen and at[F[t]][:2] == (i + side[c][0], j + side[c][1]): seen.add(F[t]); st.append(F[t])
+            if len(seen) == len(at): break
+            at = {f: at[f] for f in at if f in seen}
+        left -= at.keys(); patches.append(at)
+    rest = [f for f in range(m.nf) if not any(f in at for at in patches)] if len(patches) < 50 else sorted(set(range(m.nf)) - {f for at in patches for f in at}); was = np.empty(len(me.edges), bool); me.edges.foreach_get('use_seam', was); uv = np.zeros((len(me.loops), 2))
+    if rest:
+        P = seams.grow(m, rest, 1.15); cut = np.zeros(len(me.edges), bool); cut[list(seams.cuts(m, P))] = True
+        for at in patches:
+            for f in at:
+                for l in L[f]: cut[m.e[l]] = True
+        me.edges.foreach_set('use_seam', cut); me.update()
+        try: blender_unwrap(ob); uv = get_uv(me).reshape(-1, 2).astype(float) * 4
+        finally: me.edges.foreach_set('use_seam', was); me.update()
+    elif not me.uv_layers.active: me.uv_layers.new(name='UVMap')
+    x0 = 6.; unit = .05 / max(float(np.median(m.len)), 1e-12)
+    for at in patches:
+        w = spans(at)[0]; pos = []
+        for a in w:
+            c = {}; x = 0.
+            for k in range(min(a), max(a) + 2): c[k] = x; x += a.get(k, 0) * unit
+            pos.append(c)
+        for f, (i, j, r) in at.items():
+            for k in range(4): c = (k + r) % 4; uv[L[f][k]] = (x0 + pos[0][i + (c in (1, 2))], pos[1][j + (c in (2, 3))])
+        x0 += pos[0][max(pos[0])] + .5
+    set_uv(me, uv)
+
+def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0., follow=False):
     """Blender's unwrap along the marked seams, then every piece is straightened, scaled to the density and packed on whole texels.
     mir: from mirror(). The middle of the model then runs between two texels (half = 0) or through the middle of one (half = .5), and both sides get mirrored pieces"""
-    me = ob.data; old = get_uv(me) if me.uv_layers.active else None; blender_unwrap(ob); M = ob.matrix_world; uv = get_uv(me).reshape(-1, 2).astype(float); pt = points(me, uv * 4096); isl = pieces(me, pt); L = [np.arange(p.loop_start, p.loop_start + p.loop_total) for p in me.polygons]; vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); co = np.array([M @ v.co for v in me.vertices]); charts = []; X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]) if mir else None
+    me = ob.data; old = get_uv(me) if me.uv_layers.active else None; rows(ob) if follow else blender_unwrap(ob); M = ob.matrix_world; uv = get_uv(me).reshape(-1, 2).astype(float); pt = points(me, uv * 4096); isl = pieces(me, pt); L = [np.arange(p.loop_start, p.loop_start + p.loop_total) for p in me.polygons]; vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); co = np.array([M @ v.co for v in me.vertices]); charts = []; X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]) if mir else None
     for k in np.unique(isl):
         fs = np.flatnonzero(isl == k); ls = np.concatenate([L[f] for f in fs]); wa = sum(float(np.linalg.norm(sum(np.cross(co[vi[l[i]]] - co[vi[l[0]]], co[vi[l[i + 1]]] - co[vi[l[0]]]) for i in range(1, len(l) - 1)))) / 2 for f in fs for l in (L[f],)); ua = sum(abs(area(uv[L[f]])) for f in fs); q = uv[ls] * math.sqrt(wa / ua if ua > 1e-12 else 0) * density
         e = np.concatenate([np.roll(uv[L[f]], -1, 0) - uv[L[f]] for f in fs]); w = np.hypot(e[:, 0], e[:, 1]); a4 = 4 * np.arctan2(e[:, 1], e[:, 0]); t = -math.atan2((w * w * np.sin(a4)).sum(), (w * w * np.cos(a4)).sum()) / 4; c, s = math.cos(t), math.sin(t); q = q @ np.array(((c, s), (-s, c)))        # most edges end up level or upright

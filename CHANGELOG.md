@@ -6,6 +6,12 @@ When you release an update: raise `version` in `pixel_painter/blender_manifest.t
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+### Added
+- Pixel Unwrap: *Follow the faces*. Pixels run straight along the rows of four-sided faces, around rings, tubes, balls and pipes. Chosen by itself for models made of neat rows, also in Quick Setup and after Auto Seams
+### Fixed
+- Middle no longer bends a piece that was cut open on one side only
+
 ## [0.10.0] - 2026-12-22
 ### Added
 - Auto Seams: one click marks good seams on round and odd shapes. Few cuts, kept away from the front, and the same on both sides of a symmetric model. Choose Even pixels, Balanced or Long lines; optionally cut sharp corners or keep the seams you marked. In Edit Mode it only uses the selected faces

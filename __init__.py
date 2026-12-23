@@ -559,14 +559,17 @@ class PP_OT_setup(bpy.types.Operator):
     """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object"""
     bl_idname = 'pixel_painter.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
+    follow: BoolProperty(name='Follow the faces', default=False, description='Pixels run along the rows of four-sided faces. Best for rings, tubes, balls and other shapes made of neat rows')
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); uvs: BoolProperty(name='Make new pixel-aligned UVs', default=True); angle: FloatProperty(name='Flat area angle', default=2, min=0, max=60, description='Faces within this many degrees share one piece'); size: EnumProperty(name='Texture size', items=[(str(k), str(k) + ' px', '') for k in (32, 64, 128, 256, 512, 1024)], default='128'); color: FloatVectorProperty(name='Base color', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.6, .61, .62))
     @classmethod
     def poll(cls, c): return c.active_object and c.active_object.type == 'MESH' and c.mode == 'OBJECT' and not c.active_object.data.library
     def invoke(self, c, e):
-        me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; return c.window_manager.invoke_props_dialog(self, width=320)
+        me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; self.follow = unwrap.regular(me); return c.window_manager.invoke_props_dialog(self, width=320)
     def draw(self, c):
         l = self.layout; l.use_property_split = True; l.prop(self, 'uvs')
-        if self.uvs: l.prop(self, 'density'); l.prop(self, 'fit'); l.prop(self, 'angle', text='Flat angle (degrees)')
+        if self.uvs:
+            l.prop(self, 'density'); l.prop(self, 'follow')
+            if not self.follow: l.prop(self, 'fit'); l.prop(self, 'angle', text='Flat angle (degrees)')
         else: l.prop(self, 'size')
         l.prop(self, 'color'); b = l.box()
         if self.uvs and c.active_object.data.uv_layers: b.label(text='This replaces the current UVs.', icon='ERROR')
@@ -576,12 +579,12 @@ class PP_OT_setup(bpy.types.Operator):
         if not len(ob.data.polygons): self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
         if not self.uvs and not ob.data.uv_layers.active: self.report({'ERROR'}, 'This object has no UVs yet'); return {'CANCELLED'}
         if self.uvs:
-            r = unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
+            r = unwrap.seam_unwrap(ob, self.density, mir=unwrap.mirror(ob), follow=True) if self.follow else unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
             if r is None: self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter'); return {'CANCELLED'}
             W, H, n = r; msg = '%d pieces on a %d x %d texture' % (n, W, H)
         else: W = H = int(self.size); msg = 'New %d px texture' % W
         im = bpy.data.images.new('T_%s_BC' % ob.name, W, H, alpha=True); a = np.empty((H, W, 4), np.uint8); a[:] = rgb8(self.color) + [255]; session.write(im, a); im.pack(); session.POOL.pop(im.name, None)
-        if self.uvs: wish(ob, im, [self.density, self.angle, self.fit, 'FLAT'])
+        if self.uvs: wish(ob, im, [self.density, self.angle, self.fit, 'GRID' if self.follow else 'FLAT'])
         m = bpy.data.materials.new('M_%s' % ob.name)
         if m.node_tree is None: m.use_nodes = True
         nt = m.node_tree; b = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); t = nt.nodes.new('ShaderNodeTexImage'); t.image = im; t.interpolation = 'Closest'; t.location = (-320, 300); nt.links.new(t.outputs[0], b.inputs['Base Color']); b.inputs['Roughness'].default_value = .8; nt.nodes.active = t
@@ -666,7 +669,7 @@ class PP_OT_snap(UVOp, bpy.types.Operator):
 class PP_OT_unwrap(UVOp, bpy.types.Operator):
     """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
     bl_idname = 'pixel_painter.unwrap'; bl_label = 'Pixel Unwrap'
-    how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts')])
+    how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts'), ('GRID', 'Follow the faces', 'Pixels run along the rows of four-sided faces, straight around rings, tubes and balls. Marked seams are not used')])
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     middle: EnumProperty(name='Middle', items=[('LINE', 'Between two pixels', 'The middle of the model runs exactly between two pixels, and both sides get the same grid, mirrored. Best for symmetric painting'), ('PIXEL', 'Through a pixel', 'One column of pixels sits exactly on the middle of the model, for a one pixel wide line down the center'), ('NONE', 'Off', 'Pieces line up by their outer edge only')])
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); angle: FloatProperty(name='Flat area angle', default=15, min=0, max=60, description='Faces within this many degrees share one piece')
@@ -680,12 +683,17 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         k = unwrap.density_of(ob, *img.size); self.now = k; w = wish(ob, img); self.density = w[0] if w else round(k, 1) if k > .5 else 12
         if w: self.fit = w[2]; self.angle = w[1]
         if w and len(w) > 4: self.middle = w[4]
+        self.neat = unwrap.regular(ob.data)
+        if self.neat and (not w or w[3] != 'SEAMS'): self.how = 'GRID'
+        elif self.how == 'GRID' and not self.neat: self.how = 'SEAMS' if w and w[3] == 'SEAMS' else 'FLAT'
         return c.window_manager.invoke_props_dialog(self, width=340)
     def draw(self, c):
-        l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density'); l.prop(self, 'fit')
+        l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density')
+        if self.how != 'GRID': l.prop(self, 'fit')
         if self.how == 'FLAT': l.prop(self, 'angle', text='Flat angle (degrees)')
         else: l.prop(self, 'middle')
-        q = l.row(); q.active = self.fit == 'WHOLE' and not (self.how == 'SEAMS' and self.middle == 'PIXEL'); q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        q = l.row(); q.active = (self.fit == 'WHOLE' or self.how == 'GRID') and not (self.how != 'FLAT' and self.middle == 'PIXEL'); q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        if getattr(self, 'neat', 0) and self.how != 'GRID': b.label(text='This model has neat rows: try Follow the faces.', icon='INFO')
         if getattr(self, 'now', 0): b.label(text='Now: %.1f pixels per meter (typical)' % self.now)
         if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
         else: b.label(text='What is painted will not line up any more.', icon='ERROR')
@@ -699,11 +707,11 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
             if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first: click Auto Seams, or use Edge > Mark Seam in Edit Mode'); return {'CANCELLED'}
         s, m = ensure(c)
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
-        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
+        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE' or self.how == 'GRID'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
         # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
         same = [round(v, 4) if isinstance(v, float) else v for v in q[:4]] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
-        mid = self.how == 'SEAMS' and self.middle != 'NONE'; mir = unwrap.mirror(ob) if mid else None; half = .5 if self.middle == 'PIXEL' else 0.
-        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole, mir=mir, half=half) if self.how == 'SEAMS' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
+        mid = self.how != 'FLAT' and self.middle != 'NONE'; mir = unwrap.mirror(ob) if mid else None; half = .5 if self.middle == 'PIXEL' else 0.
+        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole, mir=mir, half=half, follow=self.how == 'GRID') if self.how != 'FLAT' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
         if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
         W, H, n = r
         if self.corners and whole and not (mir and half): unwrap.snap(me, W, H)
@@ -736,9 +744,10 @@ class PP_OT_seams(UVOp, bpy.types.Operator):
         c.window.cursor_set('WAIT') if c.window else None
         try: P, cut = seams.auto(ob, {'EVEN': 1.07, 'BALANCED': 1.15, 'LONG': 1.5}[self.goal], only, self.keep, self.front, math.radians(80) if self.corners else math.pi)
         finally: c.window.cursor_set('DEFAULT') if c.window else None
-        try: c.window_manager.operator_properties_last('pixel_painter.unwrap').how = 'SEAMS'       # the next Pixel Unwrap uses them
+        neat = not ed and unwrap.regular(me)
+        try: c.window_manager.operator_properties_last('pixel_painter.unwrap').how = 'GRID' if neat else 'SEAMS'       # what the next Pixel Unwrap starts with
         except Exception: pass
-        redraw(); self.report({'INFO'}, '%d pieces. Next: Pixel Unwrap with Pieces set to My seams' % len(P)); return {'FINISHED'}
+        redraw(); self.report({'INFO'}, '%d pieces. Next: Pixel Unwrap with Pieces set to %s' % (len(P), 'Follow the faces. This model has neat rows, so that looks smoother than seams' if neat else 'My seams')); return {'FINISHED'}
 class PP_OT_flow(UVOp, bpy.types.Operator):
     """Make pixels run straight across dents and folds. Bent areas become one connected piece on the texture, flat pieces stay as they are. In Edit Mode only the selected faces are used"""
     bl_idname = 'pixel_painter.line_up'; bl_label = 'Line Up Pixels'
