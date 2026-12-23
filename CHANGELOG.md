@@ -6,6 +6,13 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-22
+### Fixed
+- Pixel Unwrap: **Middle** was missing with *Flat areas*. It now shows for every way of unwrapping. It starts on Off for textures unwrapped by flat areas, so your painting stays put until you choose it
+- Middle now works on half a model with a Mirror modifier
+- Middle now works on dented or uneven models, and says so when the middle is too bent to follow the grid
+- Repeating the same unwrap with *Exact size* no longer shifts the grid
+
 ## [0.14.1] - 2026-12-22
 ### Fixed
 - The panel said "No color texture on this object" on objects that have one

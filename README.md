@@ -6,11 +6,11 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.14.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.14.2** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.14.1.zip`](dist/pixelation_station-0.14.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.14.2.zip`](dist/pixelation_station-0.14.2.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
@@ -124,7 +124,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 | Pixels drift diagonally around a ring | **Follow the faces** |
 | Some pixels are badly stretched | **Auto Seams** with **Even pixels** instead of Follow the faces |
 | Painting one copy also changes the other | Select the copy and press **Separate** at the top of the panel |
-| The grid is off center | **Middle** > **Between two pixels**, with My seams or Follow the faces |
+| The grid is off center | **Pixel Unwrap** > **Middle** > **Between two pixels** |
 | Auto Seams makes lots of tiny pieces | Some faces are flipped. In Edit Mode, select all and press **Shift+N** |
 | Roughness, glow or relief don't show | Turn off **Flat View** and use Material Preview or Rendered |
 
@@ -221,7 +221,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 - **Pixel size** when unwrapping: *Exact size* gives every pixel exactly the pixels per meter you type; *Fit whole pixels* stretches each piece a little for clean edges
 - **Follow the faces**: for rings, tubes, balls and other models made of neat rows of four-sided faces. Pixels run straight along the rows; they get a little narrower where the model does, like on the inside of a ring
 - **Auto Seams** marks good seams for you on round and odd shapes (up to 20,000 faces): few cuts, away from the front, mirrored on symmetric models. Then use Pixel Unwrap with *My seams*
-- **Middle** when unwrapping with *My seams* or *Follow the faces*: the center line of a symmetric model lands exactly between two pixels, or through one, and both sides get mirrored grids
+- **Middle**, for every way of unwrapping: the center line of the model lands exactly between two pixels, or through one, and both sides get mirrored grids. Works on whole models, on half a model with a Mirror modifier, and on dented or uneven models as long as the middle runs straight
 - **Line Up Pixels** makes rows and columns run straight across dents and folds: bent areas become one connected piece with whole pixels in every patch, while flat pieces keep every pixel. Works on all bent areas, or only the selected faces in Edit Mode, and your painting, layers and maps move along
 - **Pixel Unwrap** lays a model out on the pixel grid by flat areas or along your marked seams, at the pixels per meter you choose
 - Pixel Unwrap can move your painting, layers and the normal, ORM and emissive maps to the new UVs. They go into new textures; the old ones stay in the file

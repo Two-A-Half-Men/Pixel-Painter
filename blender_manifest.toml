@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "pixelation_station"
-version = "0.14.1"
+version = "0.14.2"
 name = "Pixelation Station"
 tagline = "Paint pixel art textures directly on low-poly models"
 maintainer = "Zipper"

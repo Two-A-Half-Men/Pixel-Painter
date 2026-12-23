@@ -5,12 +5,15 @@ from mathutils import Vector
 from mathutils.kdtree import KDTree
 from . import core
 
-def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None, reuse=True):
+def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None, reuse=True, mir=None, half=0.):
     """like: (w, h) of the painted texture. Pieces then keep their old direction and, with reuse, their outline and pixel size, so the painting survives exactly.
-    snap: stretch pieces to whole texels. Without it every piece has exactly the density, also when it is slightly bent"""
+    snap: stretch pieces to whole texels. Without it every piece has exactly the density, also when it is slightly bent
+    mir: from middle(). The middle of the model then runs between two texels (half = 0) or through one (half = .5)"""
     bm = bmesh.new(); bm.from_mesh(ob.data); bm.faces.ensure_lookup_table(); M = ob.matrix_world; N = M.to_3x3().inverted_safe().transposed()
     uvl = bm.loops.layers.uv.active or bm.loops.layers.uv.new('UVMap'); nor = [(N @ f.normal).normalized() if f.normal.length else Vector((0, 0, 1)) for f in bm.faces]; seen = set(); charts = []; lim = math.cos(math.radians(angle))
-    old = {l: l[uvl].uv.copy() for f in bm.faces for l in f.loops} if like else None
+    old = {l: l[uvl].uv.copy() for f in bm.faces for l in f.loops} if like else None; done = {}; num = {}; k = 0
+    for f in bm.faces:
+        for l in f.loops: num[l] = k; k += 1
     for f in bm.faces:
         if f.index in seen: continue
         seen.add(f.index); g = [f]; st = [f]
@@ -28,13 +31,17 @@ def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None,
             for q in g: X = P[k:k + len(q.loops)]; k += len(q.loops); flat += abs(area(X))
             real = sum(world_area(q, M) for q in g) * density * density
             if flat > 1e-9: P *= math.sqrt(real / flat)
-        P -= P.min(0); s = P.max(0); want = s
+        P -= P.min(0); s = P.max(0); want = s; P0 = P
         if like and reuse:
-            O = np.array([old[l] for l in ls]) * like; near = (np.abs(O - np.rint(O)) < .02).mean(0) >= .5; O -= np.where(near, np.floor(O.min(0) + 1e-3), O.min(0)); o = O.max(0)
+            O = np.array([old[l] for l in ls]) * like; near = (np.abs(O - np.rint(O)) < .02).mean(0) >= .5; keep = bool(mir) or not snap; low = O.min(0); O -= np.where(near | keep, np.floor(low + 1e-3), low); o = O.max(0) - (O.min(0) if keep else 0)
             if (np.abs(o - s) <= .2 * s + .6).all(): P = O; s = want = o                       # same size as before: reuse the old outline as it was
         r = np.maximum(np.round(want), 1) if snap else np.maximum(np.ceil(s - 1e-4), 1)
-        if like and reuse and P is O: r = np.where(near, np.ceil(s - 1e-3), r); P *= np.where(near, 1, r / np.maximum(s, 1e-6))      # already lined up: do not stretch it for a bent corner
+        if like and reuse and P is O: s = P.max(0) if keep else s; r = np.maximum(np.where(near | keep, np.ceil(s - 1e-3), r), 1); P = P * np.where(near | keep, 1, r / np.maximum(s, 1e-6)); O = P      # already lined up: do not stretch it for a bent corner
         elif snap: P *= r / np.maximum(s, 1e-6)
+        if mir and not (like and reuse and P is O):
+            ids = [num[l] for l in ls]; to = [int(mir[2][i]) for i in ids]; tw = done.get(frozenset(to)) if min(to) >= 0 else None; m = beside(charts[tw[0]], P0, [tw[1][i] for i in to]) if tw else flat_center(P0, g, mir, snap, half)
+            if m: P, r = m
+            if frozenset(ids) != frozenset(to): done[frozenset(ids)] = (len(charts), {i: a for a, i in enumerate(ids)})
         charts.append((ls, P, (int(r[0]), int(r[1]))))
     res = core.pack([c[2] for c in charts], pad, size=size)
     if not res: bm.free(); return None
@@ -42,6 +49,33 @@ def pixel_unwrap(ob, density, angle=2.0, pad=2, snap=True, size=None, like=None,
     for (ls, P, _), (x, y) in zip(charts, pos):
         for l, p in zip(ls, P): l[uvl].uv = ((p[0] + x) / W, (p[1] + y) / H)
     bm.to_mesh(ob.data); bm.free(); ob.data.update(); return W, H, len(charts)
+
+def flat_center(P, g, mir, snap, half):
+    """line a flat piece up with the middle of the model. P: its points in texels, face after face. None when the middle does not run straight through it"""
+    ax, at = mir[0], mir[1]; pts = []; k = 0; X = [[l.vert.co[ax] - at for l in f.loops] for f in g]; eps = 1e-5 + max(abs(x) for q in X for x in q) * 1e-5
+    for x in X:
+        n = len(x); q = P[k:k + n]; k += n
+        for i in range(n):
+            j = (i + 1) % n
+            if abs(x[i]) <= eps: pts.append(q[i])
+            elif abs(x[j]) > eps and x[i] * x[j] < 0: pts.append(q[i] + (q[j] - q[i]) * (x[i] / (x[i] - x[j])))
+    if len(pts) < 2: return None
+    pts = np.array(pts); d = np.ptp(pts, axis=0); a = int(d[0] > d[1])
+    if d[a] > .1 or d[1 - a] < .3: return None                                                    # slanted, or only touched in one corner
+    P = P - P.min(0); s = P.max(0); m = float(pts[:, a].mean()); w = float(s[a]); r = np.maximum(np.floor(s + .5) if snap else np.ceil(s - 1e-4), 1); left, right = m, w - m
+    if snap: P[:, 1 - a] *= r[1 - a] / max(s[1 - a], 1e-6)
+    if min(left, right) < .02:                                                                    # half a model: the middle is the edge of the piece
+        n = max(math.floor(w - half + .5), 0 if half else 1) + half if snap else w; P[:, a] *= n / max(w, 1e-6); P[:, a] += half if left < .02 else (half - n) % 1
+    elif snap and abs(left - right) < max(.05, .01 * w): n = max(math.floor(w / 2 - half + .5), 0 if half else 1) + half; P[:, a] *= 2 * n / w
+    else: k = r[a] / max(w, 1e-6) if snap else 1; P[:, a] *= k; P[:, a] += (half - m * k) % 1
+    P[:, a] -= math.floor(P[:, a].min() + 1e-3); r[a] = max(math.ceil(P[:, a].max() - 1e-3), 1); return P, r
+def beside(c, P, i):
+    """the same piece on the other side gets the same grid, mirrored, without turning its picture around"""
+    q = c[1][i]; out = np.empty_like(P); A = (P - P.mean(0)).T @ (q - q.mean(0))
+    if abs(A[0, 0]) + abs(A[1, 1]) < abs(A[0, 1]) + abs(A[1, 0]): q = q[:, ::-1]; A = A[:, ::-1]; size = c[2][::-1]
+    else: size = c[2]
+    for a in range(2): out[:, a] = q[:, a] if A[a, a] >= 0 else size[a] - q[:, a]
+    return (out, np.array(size, float)) if abs((out - out.mean(0)) - (P - P.mean(0))).max() < max(1.5, .1 * float(np.ptp(P, axis=0).max())) else None
 
 def world_area(f, M):
     v = [M @ l.vert.co for l in f.loops]; return sum(((v[i] - v[0]).cross(v[i + 1] - v[0]) for i in range(1, len(v) - 1)), Vector()).length / 2
@@ -153,6 +187,66 @@ def mirror(ob):
         o = max(o, key=lambda f: nor[f] @ (nor[i] * flip)); st, so = me.polygons[i].loop_start, me.polygons[o].loop_start
         for a, j in enumerate(k): lp[st + a] = so + vs[o].index(j)
     return ax, at, lp
+
+def middle(ob):
+    """like mirror(), but also for half a model with a Mirror modifier and for models whose sides are damaged. Returns (axis, position, partners), is it half a model"""
+    me = ob.data; n = len(me.vertices)
+    if not n or not len(me.polygons): return None, False
+    co = np.empty(n * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3).astype(float); lo, hi = co.min(0), co.max(0); size = max(float((hi - lo).max()), 1e-7); none = np.full(len(me.loops), -1)
+    for m in ob.modifiers:
+        if m.type != 'MIRROR' or not m.show_viewport: continue
+        R = ob.matrix_world.inverted_safe() @ m.mirror_object.matrix_world if m.mirror_object else None
+        for k in range(3):
+            if not m.use_axis[k]: continue
+            v = np.array(R.to_3x3().col[k].normalized()) if R else np.eye(3)[k]; ax = int(abs(v).argmax()); at = float(R.translation[ax]) if R else 0.
+            if abs(v[ax]) < .9999 or ax == 2: continue
+            x = co[:, ax] - at; tol = max(m.merge_threshold if m.use_mirror_merge else 0, size * 1e-5); tol = min(tol, size * .01)
+            if (x.min() > -tol or x.max() < tol) and (abs(x) <= tol).sum() > 1: return (ax, at, none), True
+    r = mirror(ob)
+    if r: return r, False
+    tree = KDTree(n); best = None
+    for i, c in enumerate(co): tree.insert(c, i)
+    tree.balance()
+    for ax in (0, 1):                                                                             # dented or uneven: which direction still looks about the same on both sides?
+        w = hi[ax] - lo[ax]
+        if w < size * .01: continue
+        for at in (0., float(lo[ax] + hi[ax]) / 2):
+            if not lo[ax] + w * .2 < at < hi[ax] - w * .2: continue
+            q = co.copy(); q[:, ax] = 2 * at - q[:, ax]; d = np.array([tree.find(c)[2] for c in q]); fit = float((d < size * .06).mean()) - float(d.mean()) / size
+            if fit > .6 and (best is None or fit > best[0] + .03): best = (fit, ax, at)
+    return ((best[1], best[2], none) if best else None), False
+
+def on_middle(ob, W, H, mir, half):
+    """(how many faces have the middle of the model on the grid, how many faces it runs through)"""
+    me = ob.data; uv = get_uv(me).reshape(-1, 2).astype(float) * (W, H); X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]); vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); good = total = 0; eps = 1e-5 + abs(X).max() * 1e-5; near = np.array([X[list(p.vertices)].min() <= eps and X[list(p.vertices)].max() >= -eps for p in me.polygons], bool)
+    for f in np.flatnonzero(near):
+        p = me.polygons[int(f)]; l = np.arange(p.loop_start, p.loop_start + p.loop_total); m = middle_line(me, mir, [0], [l], vi, X, uv[l], {int(k): i for i, k in enumerate(l)})
+        if len(m) < 2 or np.ptp(m, axis=0).max() < .3: continue
+        d = np.ptp(m, axis=0); q = m[:, int(d[0] > d[1])] - half; total += 1; good += bool((abs(q - np.rint(q)) < .05).all())
+    return good, total
+
+def round_unwrap(ob, density, mir=None, whole=True, **k):
+    """seam_unwrap() for any object. Half a model (whole = False) is laid out together with its mirror image, so the middle comes out straight, and only the real half gets a place"""
+    if whole or not mir: return seam_unwrap(ob, density, mir=mir, **k)
+    me = ob.data; n = len(me.vertices); ax, at = mir[0], mir[1]; co = np.empty(n * 3, np.float32); me.vertices.foreach_get('co', co); co = co.reshape(-1, 3); x = co[:, ax] - at; size = float(np.ptp(co, axis=0).max()); tol = size * 1e-5
+    for m in ob.modifiers:
+        if m.type == 'MIRROR' and m.use_mirror_merge: tol = max(tol, min(m.merge_threshold, size * .01))
+    on = abs(x) <= tol; to = np.where(on, np.arange(n), 0); to[~on] = n + np.arange(int((~on).sum())); other = co[~on].copy(); other[:, ax] = 2 * at - other[:, ax]; V = co.copy(); V[on, ax] = at; F = [list(p.vertices) for p in me.polygons]; G = []; lp = np.full(len(me.loops), -1); st = len(me.loops); more = []
+    for p, f in zip(me.polygons, F):
+        if on[f].all(): lp[p.loop_start:p.loop_start + len(f)] = np.arange(p.loop_start, p.loop_start + len(f)); continue
+        G.append([int(to[v]) for v in reversed(f)]); lp[p.loop_start:p.loop_start + len(f)] = np.arange(st + len(f) - 1, st - 1, -1); more.extend(range(p.loop_start + len(f) - 1, p.loop_start - 1, -1)); st += len(f)
+    full = bpy.data.meshes.new('pxs_whole'); full.from_pydata(np.concatenate([V, other]).tolist(), [], F + G); cut = {tuple(sorted(e.vertices)) for e in me.edges if e.use_seam}; cut |= {tuple(sorted((int(to[a]), int(to[b])))) for a, b in cut}
+    for e in full.edges: e.use_seam = tuple(sorted(e.vertices)) in cut
+    full.uv_layers.new(name='UVMap'); o = bpy.data.objects.new('pxs_whole', full); vl = bpy.context.view_layer; act = vl.objects.active; sp = bpy.context.space_data
+    try:
+        (ob.users_collection[0] if ob.users_collection else bpy.context.scene.collection).objects.link(o); o.matrix_world = ob.matrix_world.copy()
+        if sp and sp.type == 'VIEW_3D' and sp.local_view: o.local_view_set(sp, True)
+        vl.update(); vl.objects.active = o; r = seam_unwrap(o, density, mir=(ax, at, np.concatenate([lp, np.array(more, int)])), own=len(me.loops), **k)
+        if r:
+            if not me.uv_layers.active: me.uv_layers.new(name='UVMap')
+            set_uv(me, get_uv(full)[:len(me.loops) * 2])
+    finally: bpy.data.objects.remove(o); bpy.data.meshes.remove(full); vl.objects.active = act
+    return r
 
 def middle_line(me, mir, fs, L, vi, X, q, k0):
     """where the middle of the model runs through a piece: points in texels"""
@@ -278,9 +372,10 @@ def rows(ob, wide=2.4):
         x0 += pos[0][max(pos[0])] + .5
     set_uv(me, uv)
 
-def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0., follow=False):
+def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0., follow=False, own=None):
     """Blender's unwrap along the marked seams, then every piece is straightened, scaled to the density and packed on whole texels.
-    mir: from mirror(). The middle of the model then runs between two texels (half = 0) or through the middle of one (half = .5), and both sides get mirrored pieces"""
+    mir: from mirror(). The middle of the model then runs between two texels (half = 0) or through the middle of one (half = .5), and both sides get mirrored pieces
+    own: only the first so many corners need a place on the texture"""
     me = ob.data; old = get_uv(me) if me.uv_layers.active else None; rows(ob) if follow else blender_unwrap(ob); M = ob.matrix_world; uv = get_uv(me).reshape(-1, 2).astype(float); pt = points(me, uv * 4096); isl = pieces(me, pt); L = [np.arange(p.loop_start, p.loop_start + p.loop_total) for p in me.polygons]; vi = np.empty(len(me.loops), np.int32); me.loops.foreach_get('vertex_index', vi); co = np.array([M @ v.co for v in me.vertices]); charts = []; X = np.array([v.co[mir[0]] - mir[1] for v in me.vertices]) if mir else None
     for k in np.unique(isl):
         fs = np.flatnonzero(isl == k); ls = np.concatenate([L[f] for f in fs]); wa = sum(float(np.linalg.norm(sum(np.cross(co[vi[l[i]]] - co[vi[l[0]]], co[vi[l[i + 1]]] - co[vi[l[0]]]) for i in range(1, len(l) - 1)))) / 2 for f in fs for l in (L[f],)); ua = sum(abs(area(uv[L[f]])) for f in fs); q = uv[ls] * math.sqrt(wa / ua if ua > 1e-12 else 0) * density
@@ -291,6 +386,11 @@ def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0., fol
             m = center(me, mir, fs, ls, q, snap, half, L, vi, X)
             if m: charts.append((ls, m[0], (int(round(m[1][0])), int(round(m[1][1]))))); continue
         q -= q.min(0); s = q.max(0); r = np.maximum(np.floor(s + .5) if snap else np.ceil(s - 1e-4), 1); q *= r / np.maximum(s, 1e-6) if snap else 1; charts.append((ls, q, (int(r[0]), int(r[1]))))
+    if own is not None:
+        cut, charts = charts, []
+        for ls, q, _ in cut:
+            k = ls < own
+            if k.any(): q = q[k] - np.floor(q[k].min(0) + 1e-3); r = np.maximum(np.ceil(q.max(0) - 1e-3), 1); charts.append((ls[k], q, (int(r[0]), int(r[1]))))
     res = core.pack([c[2] for c in charts], pad, size=size)
     if not res:
         if old is not None: set_uv(me, old)

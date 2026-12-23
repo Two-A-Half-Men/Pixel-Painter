@@ -580,7 +580,7 @@ class PXS_OT_setup(bpy.types.Operator):
         if not len(ob.data.polygons): self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
         if not self.uvs and not ob.data.uv_layers.active: self.report({'ERROR'}, 'This object has no UVs yet'); return {'CANCELLED'}
         if self.uvs:
-            r = unwrap.seam_unwrap(ob, self.density, mir=unwrap.mirror(ob), follow=True) if self.follow else unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
+            r = (lambda m: unwrap.round_unwrap(ob, self.density, m[0], not m[1], follow=True))(unwrap.middle(ob)) if self.follow else unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
             if r is None: self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter'); return {'CANCELLED'}
             W, H, n = r; msg = '%d pieces on a %d x %d texture' % (n, W, H)
         else: W = H = int(self.size); msg = 'New %d px texture' % W
@@ -634,7 +634,7 @@ def fresh(c):
 def wish(ob, img, new=None):
     """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None"""
     if new is not None: img['pixelation_station_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
-    try: k = json.loads(img.get('pixelation_station_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6) else None
+    try: k = json.loads(img.get('pixelation_station_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6, 7) else None
     except (ValueError, TypeError): return None
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
@@ -667,14 +667,17 @@ class PXS_OT_snap(UVOp, bpy.types.Operator):
         s = fresh(c)
         if s: log_geo(c, s, was, geo_state([k[0] for k in L], img))
         self.report({'INFO'}, 'UV corners on the grid: %d%% before, %d%% now' % (a / tot * 100, b / tot * 100) + ('. %d stayed because their faces are too thin' % stay if stay else '')); return {'FINISHED'}
+def switched(p, c):
+    if p.auto and p.how != 'FLAT' and p.middle == 'NONE': p.auto = False; p.middle = 'LINE'
 class PXS_OT_unwrap(UVOp, bpy.types.Operator):
     """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
     bl_idname = 'pixelation_station.unwrap'; bl_label = 'Pixel Unwrap'
-    how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts'), ('GRID', 'Follow the faces', 'Pixels run along the rows of four-sided faces, straight around rings, tubes and balls. Marked seams are not used')])
+    how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts'), ('GRID', 'Follow the faces', 'Pixels run along the rows of four-sided faces, straight around rings, tubes and balls. Marked seams are not used')], update=switched)
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     middle: EnumProperty(name='Middle', items=[('LINE', 'Between two pixels', 'The middle of the model runs exactly between two pixels, and both sides get the same grid, mirrored. Best for symmetric painting'), ('PIXEL', 'Through a pixel', 'One column of pixels sits exactly on the middle of the model, for a one pixel wide line down the center'), ('NONE', 'Off', 'Pieces line up by their outer edge only')])
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); angle: FloatProperty(name='Flat area angle', default=15, min=0, max=60, description='Faces within this many degrees share one piece')
     paint: EnumProperty(name='Painting', items=[('KEEP', 'Move it to the new UVs', 'Makes a new texture and material with your painting, layers and the other maps in their new places. The old ones stay in the file'), ('LEAVE', 'Leave the texture alone', 'Only the UVs change, so what is painted will not line up any more')])
+    auto: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     corners: BoolProperty(name='Snap every corner too', default=False, description='Also round the corners inside each piece. Slightly bends slanted and round shapes')
     def invoke(self, c, e):
         ob, n, img = active_canvas(c)
@@ -684,16 +687,19 @@ class PXS_OT_unwrap(UVOp, bpy.types.Operator):
         k = unwrap.density_of(ob, *img.size); self.now = k; w = wish(ob, img); self.density = w[0] if w else round(k, 1) if k > .5 else 12
         if w: self.fit = w[2]; self.angle = w[1]
         if w and len(w) > 4: self.middle = w[4]
+        flat = not w or w[3] == 'FLAT'; self.auto = flat and (not w or len(w) < 6)              # Off to begin with: flat areas that are painted already keep every pixel
+        if self.auto: self.middle = 'NONE'
         self.neat = unwrap.regular(ob.data)
         if self.neat and (not w or w[3] != 'SEAMS'): self.how = 'GRID'
         elif self.how == 'GRID' and not self.neat: self.how = 'SEAMS' if w and w[3] == 'SEAMS' else 'FLAT'
+        if self.auto and self.how != 'FLAT': self.middle = 'LINE'
         return c.window_manager.invoke_props_dialog(self, width=340)
     def draw(self, c):
         l = self.layout; l.use_property_split = True; l.prop(self, 'how'); l.prop(self, 'density')
         if self.how != 'GRID': l.prop(self, 'fit')
         if self.how == 'FLAT': l.prop(self, 'angle', text='Flat angle (degrees)')
-        else: l.prop(self, 'middle')
-        q = l.row(); q.active = (self.fit == 'WHOLE' or self.how == 'GRID') and not (self.how != 'FLAT' and self.middle == 'PIXEL'); q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        l.prop(self, 'middle')
+        q = l.row(); q.active = (self.fit == 'WHOLE' or self.how == 'GRID') and self.middle != 'PIXEL'; q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
         if getattr(self, 'neat', 0) and self.how != 'GRID': b.label(text='This model has neat rows: try Follow the faces.', icon='INFO')
         if getattr(self, 'now', 0): b.label(text='Now: %.1f pixels per meter (typical)' % self.now)
         if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
@@ -711,15 +717,19 @@ class PXS_OT_unwrap(UVOp, bpy.types.Operator):
         s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE' or self.how == 'GRID'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
         # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
         same = [round(v, 4) if isinstance(v, float) else v for v in q[:4]] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
-        mid = self.how != 'FLAT' and self.middle != 'NONE'; mir = unwrap.mirror(ob) if mid else None; half = .5 if self.middle == 'PIXEL' else 0.
-        r = unwrap.seam_unwrap(ob, self.density, size=size, snap=whole, mir=mir, half=half, follow=self.how == 'GRID') if self.how != 'FLAT' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same)
+        mid = self.middle != 'NONE' and (self.how != 'FLAT' or self.properties.is_property_set('middle')); mir, part = unwrap.middle(ob) if mid else (None, False); half = .5 if self.middle == 'PIXEL' else 0.
+        if same and mir and self.how == 'FLAT': a, b = unwrap.on_middle(ob, w, h, mir, half); same = a == b or bool(q and len(q) > 5 and q[4] == self.middle)
+        r = unwrap.round_unwrap(ob, self.density, mir, not part, size=size, snap=whole, half=half, follow=self.how == 'GRID') if self.how != 'FLAT' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same, mir=mir, half=half)
         if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
         W, H, n = r
         if self.corners and whole and not (mir and half): unwrap.snap(me, W, H)
         msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H) + ('. No middle found: the two sides of this model differ' if mid and not mir else ''); new = img
+        if mir:
+            a, b = unwrap.on_middle(ob, W, H, mir, half)
+            if b and a < b * .5: msg += '. The middle is bent or slanted in most places, so it could not sit on the grid there'
         if keep:
             layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
-        wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle]); s = fresh(c)
+        wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle if mid else 'NONE', 1]); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
 class PXS_OT_seams(UVOp, bpy.types.Operator):
