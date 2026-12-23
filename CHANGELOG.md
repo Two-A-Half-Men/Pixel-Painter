@@ -6,6 +6,15 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+### Added
+- **Filters** tab in the sidebar of the 3D View and Image Editor, next to Pixelation Station and Stamps, with 14 filters for the active layer:
+  - Color: Adjust Colors, Tint, Invert
+  - Pixel: Match Palette, Fewer Shades, Bigger Pixels, Remove Specks, Outline, Smooth, Sharpen
+  - Wear and texture: Grain, Grime, Worn Edges, Scan Lines
+- Filters show live on the model while you change their settings. **Apply** is one undo step, **Cancel** puts everything back
+- Filters stay inside a selection, and can be limited to this object or to your palette
+
 ## [0.14.2] - 2026-12-22
 ### Fixed
 - Pixel Unwrap: **Middle** was missing with *Flat areas*. It now shows for every way of unwrapping. It starts on Off for textures unwrapped by flat areas, so your painting stays put until you choose it

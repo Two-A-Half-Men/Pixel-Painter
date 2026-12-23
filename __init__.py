@@ -6,7 +6,7 @@ from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, legacy, unwrap, seams, session, stamps, maps, symmetry
+from . import core, legacy, unwrap, seams, session, stamps, maps, symmetry, filters
 from .session import Session, Hit, canvas_node
 
 def version():
@@ -104,7 +104,7 @@ def renamed(img):
         if u and u == set(s.data) and s.img is None:
             s.uid = session.ident(img); session.settle(); return session.POOL.get(img.name)
 def close(): session.S = None
-def forget(): PUSH[0] = 0.; session.S = None; session.POOL.clear(); session.LOG.clear(); session.REDO.clear()
+def forget(): filters.LIVE.clear(); PUSH[0] = 0.; session.S = None; session.POOL.clear(); session.LOG.clear(); session.REDO.clear()
 def store_all():
     session.settle()
     for s in list(session.POOL.values()):
@@ -150,7 +150,7 @@ class PXS_Scene(bpy.types.PropertyGroup):
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
     ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PXS_Color); swatch: IntProperty(default=-1, options={'HIDDEN'})
     stamp_id: StringProperty(default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
-    step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw())
+    step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw()); filters: PointerProperty(type=filters.PXS_Filter)
 
 # ---------------------------------------------------------------- finding the texel under the mouse
 def hit_3d(s, region, rv, xy, M=None):
@@ -1268,7 +1268,7 @@ def first():
     except Exception: ERR.append(traceback.format_exc())
     take_over(); default_palette(); stamps.load(True); redraw()
 
-CLASSES = [PXS_Color, PXS_Ref, PXS_Layer, PXS_Image, PXS_Scene, PXS_OT_stroke, PXS_OT_tool, PXS_OT_undo, PXS_OT_size, PXS_OT_swap, PXS_OT_swatch, PXS_OT_palette, PXS_OT_load, PXS_OT_save_pal, PXS_OT_clip, PXS_OT_layer, PXS_OT_setup, PXS_OT_snap, PXS_OT_unwrap, PXS_OT_seams, PXS_OT_flow, PXS_OT_separate, PXS_OT_save, PXS_OT_flat, PXS_OT_see, PXS_OT_stamp_normals, PXS_OT_start, PXS_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PXS_Color, PXS_Ref, PXS_Layer, PXS_Image, filters.PXS_Filter, PXS_Scene, PXS_OT_stroke, PXS_OT_tool, PXS_OT_undo, PXS_OT_size, PXS_OT_swap, PXS_OT_swatch, PXS_OT_palette, PXS_OT_load, PXS_OT_save_pal, PXS_OT_clip, PXS_OT_layer, PXS_OT_setup, PXS_OT_snap, PXS_OT_unwrap, PXS_OT_seams, PXS_OT_flow, PXS_OT_separate, PXS_OT_save, PXS_OT_flat, PXS_OT_see, PXS_OT_stamp_normals, PXS_OT_start, PXS_UL_layers] + UI + stamps.CLASSES + filters.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():
@@ -1284,7 +1284,7 @@ def register():
     bpy.app.timers.register(keeper, first_interval=20, persistent=True); bpy.app.timers.register(first, first_interval=.1)
 def unregister():
     global icons
-    try: store_all(); forget()
+    try: filters.stop(); store_all(); forget()
     except Exception: pass
     symmetry.CACHE.clear()
     for t in (keeper, first, wake, sym_wake):

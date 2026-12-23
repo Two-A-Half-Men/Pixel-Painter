@@ -6,11 +6,11 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.14.2** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.15.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.14.2.zip`](dist/pixelation_station-0.14.2.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.15.0.zip`](dist/pixelation_station-0.15.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
@@ -82,6 +82,7 @@ Dents are the job of **Line Up Pixels**. It makes the rows run straight through 
 | Keep a stroke off nearby objects | **Stay on this piece** | Painting a door without touching the frame |
 | Keep a stroke inside one panel | **Stop at panel edges** | Coloring up to a seam |
 | Recolor what is already painted | **Lock transparency** | Changing the color of a decal |
+| Change a whole layer at once | **Filters** tab | Grime or worn edges on a new layer, matching a picture to your palette |
 
 ### Step 4: use layers for things you may change
 
@@ -167,6 +168,16 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 - Import PNG pictures (8-bit, up to 512 px)
 - Your stamps are plain PNG files in a personal folder, available in every .blend and kept when you update the add-on
 - Unfinished canvases are kept in the .blend when you save it
+
+### Filters
+- Their own **Filters** tab in the sidebar of the 3D View and Image Editor. They change the color of the active layer
+- Live preview on the model while you set them up. **Apply** is one undo step, **Cancel** puts everything back
+- **Color:** Adjust Colors (brightness, contrast, saturation, hue), Tint, Invert
+- **Pixel:** Match Palette, Fewer Shades, Bigger Pixels, Remove Specks, Outline, Smooth, Sharpen
+- **Wear and texture:** Grain, Grime, Worn Edges, Scan Lines. Put Grime and Worn Edges on a new layer, so you can fade or hide them later
+- **Strength** for every filter, and **Keep to palette** so no new colors appear
+- Only inside the selection if there is one; **This object only** leaves other objects on the same texture alone
+- Panels that touch in the texture but not on the model are never mixed
 
 ### Roughness, metallic and emission
 - Sliders under Opacity, each with its own on/off box, for pencil, line, rectangle, ellipse, fill and stamp
