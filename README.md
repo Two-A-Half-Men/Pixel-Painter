@@ -48,6 +48,8 @@ The wrong choice is easy to spot: the pixels look shuffled. The same ring, unwra
 
 If the model has no texture yet, **Quick Setup** makes one and unwraps by flat areas or by following the faces. For heads and creatures, run Auto Seams and Pixel Unwrap after it.
 
+To put several models on one texture, select them all before you press **Pixel Unwrap** or **Quick Setup**.
+
 ### Step 2: pick the unwrap settings
 
 | Setting | Choose | When |
@@ -235,6 +237,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 - **Middle**, for every way of unwrapping: the center line of the model lands exactly between two pixels, or through one, and both sides get mirrored grids. Works on whole models, on half a model with a Mirror modifier, and on dented or uneven models as long as the middle runs straight
 - **Line Up Pixels** makes rows and columns run straight across dents and folds: bent areas become one connected piece with whole pixels in every patch, while flat pieces keep every pixel. Works on all bent areas, or only the selected faces in Edit Mode, and your painting, layers and maps move along
 - **Pixel Unwrap** lays a model out on the pixel grid by flat areas or along your marked seams, at the pixels per meter you choose
+- With several models selected, Pixel Unwrap and Quick Setup put all of them on one UV map and one texture. Normal, ORM and emissive maps stay one per material, in the same layout
 - Pixel Unwrap can move your painting, layers and the normal, ORM and emissive maps to the new UVs. They go into new textures; the old ones stay in the file
 - Shows how many UV corners are on the grid
 

@@ -399,14 +399,35 @@ def seam_unwrap(ob, density, pad=2, size=None, snap=True, mir=None, half=0., fol
     for (ls, q, _), p in zip(charts, pos): out[ls] = (q + p) / (W, H)
     set_uv(me, out); return W, H, len(charts)
 
+def together(obs, one, size=None, pad=2):
+    """unwrap several objects with one(ob) -> (width, height, pieces), then pack the pieces of all of them on one sheet. When something does not fit, every object keeps its old UVs"""
+    vl = bpy.context.view_layer; act = vl.objects.active; had = [get_uv(o.data) if o.data.uv_layers.active else None for o in obs]; C = []; res = None
+    try:
+        for i, o in enumerate(obs):
+            vl.objects.active = o; r = one(o); me = o.data
+            if not r: return None
+            uv = get_uv(me).reshape(-1, 2).astype(float) * r[:2]; n = np.empty(len(me.polygons), np.int32); me.polygons.foreach_get('loop_total', n); k = np.repeat(pieces(me, points(me, uv)), n); order = np.argsort(k, kind='stable')
+            for ls in np.split(order, np.flatnonzero(np.diff(k[order])) + 1): q = uv[ls] - np.floor(uv[ls].min(0) + 1e-3); s = np.maximum(np.ceil(q.max(0) - 1e-3), 1); C.append((i, ls, q, (int(s[0]), int(s[1]))))
+        res = core.pack([c[3] for c in C], pad, size=size)
+        if not res: return None
+        W, H, pos = res; out = [np.zeros((len(o.data.loops), 2)) for o in obs]
+        for (i, ls, q, _), p in zip(C, pos): out[i][ls] = (q + p) / (W, H)
+        for o, a in zip(obs, out): set_uv(o.data, a)
+        return W, H, len(C)
+    finally:
+        vl.objects.active = act
+        for o, a in zip(obs, had) if not res else ():
+            if a is not None: set_uv(o.data, a)
+            elif o.data.uv_layers.active: o.data.uv_layers.remove(o.data.uv_layers.active)
+
 # ---------------------------------------------------------------- carrying textures over to new UVs
 class Mover:
     """moves any texture of a mesh from its old UVs to its new ones, one new texel at a time"""
     def __init__(s, me, old):
         me.calc_loop_triangles(); n = len(me.loop_triangles); L = np.empty(n * 3, np.int32); me.loop_triangles.foreach_get('loops', L); L = L.reshape(-1, 3); T = np.empty(n * 3, np.int32); me.loop_triangles.foreach_get('vertices', T); V = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', V); s.V = V.reshape(-1, 3)[T.reshape(-1, 3)].astype(float); s.a = old.reshape(-1, 2)[L].astype(float); s.b = get_uv(me).reshape(-1, 2)[L].astype(float); mi = np.empty(n, np.int32); me.loop_triangles.foreach_get('material_index', mi); s.mi = mi; s.memo = {}
-    def table(s, W, H, w, h, mats):
+    def table(s, W, H, w, h, mats, pad=2):
         """for a W x H target and w x h source: target y, x, source y, x, triangle, and which texels are owned"""
-        key = (W, H, w, h, tuple(sorted(mats)))
+        key = (W, H, w, h, tuple(sorted(mats)), pad)
         if key in s.memo: return s.memo[key]
         src = np.full((H, W, 3), -1, np.int64); inside = np.zeros((H, W), bool)
         for i in np.flatnonzero(np.isin(s.mi, list(mats))):
@@ -418,16 +439,24 @@ class Mover:
             B = np.clip(B, 1e-4, None); B /= B.sum(1)[:, None]                                 # texels whose middle lies outside read the nearest edge
             o = B @ (s.a[i] * (w, h)); take = (ins & ~inside[ys, xs]) | (src[ys, xs, 0] < 0); ys, xs, o, ins = ys[take], xs[take], o[take], ins[take]
             src[ys, xs, 0] = np.floor(o[:, 1]).astype(int) % h; src[ys, xs, 1] = np.floor(o[:, 0]).astype(int) % w; src[ys, xs, 2] = i; inside[ys, xs] |= ins
-        own = src[..., 0] >= 0; ys, xs = np.nonzero(own); r = s.memo[key] = (ys, xs, src[ys, xs, 0], src[ys, xs, 1], src[ys, xs, 2], core.bleed_map(own, 2)); return r
+        own = src[..., 0] >= 0; ys, xs = np.nonzero(own); r = s.memo[key] = (ys, xs, src[ys, xs, 0], src[ys, xs, 1], src[ys, xs, 2], core.bleed_map(own, pad)); return r
     def frames(s, uv):
         """texture directions of every triangle in object space"""
         e1, e2 = s.V[:, 1] - s.V[:, 0], s.V[:, 2] - s.V[:, 0]; d1, d2 = uv[:, 1] - uv[:, 0], uv[:, 2] - uv[:, 0]; det = d1[:, 0] * d2[:, 1] - d1[:, 1] * d2[:, 0]; det = np.where(abs(det) < 1e-14, 1, det)[:, None]
         T = (e1 * d2[:, 1:] - e2 * d1[:, 1:]) / det; B = (e2 * d1[:, :1] - e1 * d2[:, :1]) / det; u = lambda k: k / np.maximum(np.linalg.norm(k, axis=1), 1e-12)[:, None]; return u(T), u(B)
-    def move(s, a, W, H, mats, fill, normal=False):
-        ys, xs, sy, sx, t, (bt, bf) = s.table(W, H, a.shape[1], a.shape[0], mats); out = np.empty((H, W, 4), np.uint8); out[:] = fill; c = a[sy, sx]
+    def take(s, a, W, H, mats, normal=False, pad=2):
+        """the texels this mesh owns in the new texture: y, x, color, and the padding around them"""
+        ys, xs, sy, sx, t, bleed = s.table(W, H, a.shape[1], a.shape[0], mats, pad); c = a[sy, sx]
         if normal and len(t):                                                                  # a turned piece needs its bump directions turned too
             To, Bo = s.frames(s.a); Tn, Bn = s.frames(s.b); n = (c[:, :2].astype(float) - 128) / 127; v = To[t] * n[:, :1] + Bo[t] * n[:, 1:]; x, y = (v * Tn[t]).sum(1), (v * Bn[t]).sum(1); g = np.clip((Tn[t] * Bn[t]).sum(1), -.95, .95); m = np.stack([x - g * y, y - g * x], 1) / (1 - g * g)[:, None]; c = c.copy(); c[:, :2] = np.clip(np.rint(m * 127 + 128), 0, 255)
-        out[ys, xs] = c; f = out.reshape(-1, 4); f[bt] = f[bf]; return out
+        return ys, xs, c, bleed
+    def move(s, a, W, H, mats, fill, normal=False):
+        ys, xs, c, (bt, bf) = s.take(a, W, H, mats, normal); out = np.empty((H, W, 4), np.uint8); out[:] = fill; out[ys, xs] = c; f = out.reshape(-1, 4); f[bt] = f[bf]; return out
+def paste(parts, W, H, fill, normal=False):
+    """one new texture from several meshes. parts: [(Mover, its old texture, material numbers)]"""
+    out = np.empty((H, W, 4), np.uint8); out[:] = fill; own = np.zeros((H, W), bool)
+    for mv, a, mats in parts: ys, xs, c, _ = mv.take(a, W, H, mats, normal, 0); out[ys, xs] = c; own[ys, xs] = True
+    t, f = core.bleed_map(own, 2); o = out.reshape(-1, 4); o[t] = o[f]; return out
 
 # ---------------------------------------------------------------- pixels that run across dents and folds
 def flow(ob, density, limit, like, pad=2, only=None):

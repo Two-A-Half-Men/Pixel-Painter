@@ -562,8 +562,16 @@ class PXS_OT_layer(Base, bpy.types.Operator):
             s.data.pop(b.uid); s.mdata.pop(b.uid, None); s.drop_store(b); L.remove(i); q.active = i - 1
         else: return
         return True
+def hang(m, im):
+    """show this texture as the color of a material"""
+    nt = m.node_tree; b = maps.shader(m); t = nt.nodes.new('ShaderNodeTexImage'); t.image = im; t.interpolation = 'Closest'; t.location = (b.location.x - 330, b.location.y); nt.links.new(t.outputs[0], b.inputs['Base Color']); nt.nodes.active = t
+def plain(name, im):
+    """a new sharp-pixel material"""
+    m = bpy.data.materials.new(name)
+    if m.node_tree is None: m.use_nodes = True
+    hang(m, im); maps.shader(m).inputs['Roughness'].default_value = .8; return m
 class PXS_OT_setup(bpy.types.Operator):
-    """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object"""
+    """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object. With several objects selected, all of them share one texture"""
     bl_idname = 'pixelation_station.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     follow: BoolProperty(name='Follow the faces', default=False, description='Pixels run along the rows of four-sided faces. Best for rings, tubes, balls and other shapes made of neat rows')
@@ -571,33 +579,36 @@ class PXS_OT_setup(bpy.types.Operator):
     @classmethod
     def poll(cls, c): return c.active_object and c.active_object.type == 'MESH' and c.mode == 'OBJECT' and not c.active_object.data.library
     def invoke(self, c, e):
-        me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; self.follow = unwrap.regular(me); return c.window_manager.invoke_props_dialog(self, width=320)
+        me = c.active_object.data; self.has = bool(me.uv_layers) and canvas_node(c.active_object.active_material) is not None; self.uvs = not self.has; G = group(c); self.count = sum(map(len, G)); self.follow = all(unwrap.regular(g[0].data) for g in G) if G else False; return c.window_manager.invoke_props_dialog(self, width=320)
     def draw(self, c):
         l = self.layout; l.use_property_split = True; l.prop(self, 'uvs')
         if self.uvs:
             l.prop(self, 'density'); l.prop(self, 'follow')
             if not self.follow: l.prop(self, 'fit'); l.prop(self, 'angle', text='Flat angle (degrees)')
         else: l.prop(self, 'size')
-        l.prop(self, 'color'); b = l.box()
-        if self.uvs and c.active_object.data.uv_layers: b.label(text='This replaces the current UVs.', icon='ERROR')
+        l.prop(self, 'color'); b = l.box(); n = getattr(self, 'count', 1)
+        if n > 1: b.label(text='%d selected objects go onto one texture.' % n, icon='UV')
+        if self.uvs and any(o.data.uv_layers for g in group(c) for o in g): b.label(text='This replaces the current UVs.', icon='ERROR')
         b.label(text='A new material is added. The old texture is not changed.')
     def execute(self, c):
         ob = c.active_object; close()
         if not len(ob.data.polygons): self.report({'ERROR'}, 'This object has no faces'); return {'CANCELLED'}
-        if not self.uvs and not ob.data.uv_layers.active: self.report({'ERROR'}, 'This object has no UVs yet'); return {'CANCELLED'}
+        every = [o for g in group(c) for o in g]; obs = list({o.data: o for o in reversed(every)}.values())[::-1]; bare = next((o for o in every if not o.data.uv_layers.active), None)
+        if not self.uvs and bare: self.report({'ERROR'}, 'This object has no UVs yet' if bare == ob else '%s has no UVs yet' % bare.name); return {'CANCELLED'}
         if self.uvs:
-            r = (lambda m: unwrap.round_unwrap(ob, self.density, m[0], not m[1], follow=True))(unwrap.middle(ob)) if self.follow else unwrap.pixel_unwrap(ob, self.density, self.angle, snap=self.fit == 'WHOLE')
+            one = lambda o: (lambda m: unwrap.round_unwrap(o, self.density, m[0], not m[1], follow=True))(unwrap.middle(o)) if self.follow else unwrap.pixel_unwrap(o, self.density, self.angle, snap=self.fit == 'WHOLE'); r = unwrap.together(obs, one) if len(obs) > 1 else one(ob)
             if r is None: self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter'); return {'CANCELLED'}
             W, H, n = r; msg = '%d pieces on a %d x %d texture' % (n, W, H)
         else: W = H = int(self.size); msg = 'New %d px texture' % W
         im = bpy.data.images.new('T_%s_BC' % ob.name, W, H, alpha=True); a = np.empty((H, W, 4), np.uint8); a[:] = rgb8(self.color) + [255]; session.write(im, a); im.pack(); session.POOL.pop(im.name, None)
-        if self.uvs: wish(ob, im, [self.density, self.angle, self.fit, 'GRID' if self.follow else 'FLAT'])
-        m = bpy.data.materials.new('M_%s' % ob.name)
-        if m.node_tree is None: m.use_nodes = True
-        nt = m.node_tree; b = next(n for n in nt.nodes if n.type == 'BSDF_PRINCIPLED'); t = nt.nodes.new('ShaderNodeTexImage'); t.image = im; t.interpolation = 'Closest'; t.location = (-320, 300); nt.links.new(t.outputs[0], b.inputs['Base Color']); b.inputs['Roughness'].default_value = .8; nt.nodes.active = t
-        if len(ob.material_slots) == 0: ob.data.materials.append(m)
-        elif self.uvs: ob.data.materials.clear(); ob.data.materials.append(m)
-        else: ob.material_slots[ob.active_material_index].material = m
+        if len(every) > 1: msg = '%d objects: ' % len(every) + msg
+        if self.uvs: wish(every if len(every) > 1 else ob, im, [self.density, self.angle, self.fit, 'GRID' if self.follow else 'FLAT'])
+        m = plain('M_%s' % ob.name, im)
+        if self.uvs or not len(ob.material_slots):
+            for o in obs: o.data.materials.clear() if self.uvs or not len(o.material_slots) else None
+        for o in every:
+            if len(o.material_slots) == 0: o.data.materials.append(m)
+            else: o.material_slots[o.active_material_index].material = m
         self.report({'INFO'}, msg); redraw(); return {'FINISHED'}
 # ---------------------------------------------------------------- UVs
 def found(coll, name, u):
@@ -638,10 +649,23 @@ def fresh(c):
     edges()
     redraw(); return s
 def wish(ob, img, new=None):
-    """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None"""
-    if new is not None: img['pixelation_station_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
-    try: k = json.loads(img.get('pixelation_station_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6, 7) else None
+    """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None. ob: one object, or a list of all that were unwrapped together"""
+    if new is not None: img['pixelation_station_unwrap'] = json.dumps([[o.name for o in ob] if isinstance(ob, list) else ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
+    try: k = json.loads(img.get('pixelation_station_unwrap', '')); return k[1:] if (ob.name in k[0] if isinstance(k[0], list) else k[0] == ob.name) and len(k) in (5, 6, 7) else None
     except (ValueError, TypeError): return None
+def group(c):
+    """the active mesh and the other selected ones. Linked duplicates that look the same go together: [[object, its duplicates]]"""
+    L = {}
+    for o in dict.fromkeys((c.active_object, *c.selected_objects)):
+        if o and o.type == 'MESH' and not o.library and not o.data.library and len(o.data.polygons): L.setdefault((o.data, tuple(k.material for k in o.material_slots)), []).append(o)
+    return list(L.values())
+def seamless(me):
+    """closed and without a single marked seam: cannot be laid flat"""
+    if any(e.use_seam for e in me.edges): return False
+    n = {}
+    for p in me.polygons:
+        for k in p.edge_keys: n[k] = n.get(k, 0) + 1
+    return all(v > 1 for v in n.values())
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
     @classmethod
@@ -676,7 +700,7 @@ class PXS_OT_snap(UVOp, bpy.types.Operator):
 def switched(p, c):
     if p.auto and p.how != 'FLAT' and p.middle == 'NONE': p.auto = False; p.middle = 'LINE'
 class PXS_OT_unwrap(UVOp, bpy.types.Operator):
-    """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
+    """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs. With several objects selected, all of them go onto one texture"""
     bl_idname = 'pixelation_station.unwrap'; bl_label = 'Pixel Unwrap'
     how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts'), ('GRID', 'Follow the faces', 'Pixels run along the rows of four-sided faces, straight around rings, tubes and balls. Marked seams are not used')], update=switched)
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
@@ -686,7 +710,8 @@ class PXS_OT_unwrap(UVOp, bpy.types.Operator):
     auto: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     corners: BoolProperty(name='Snap every corner too', default=False, description='Also round the corners inside each piece. Slightly bends slanted and round shapes')
     def invoke(self, c, e):
-        ob, n, img = active_canvas(c)
+        G = group(c); self.count = sum(map(len, G)) if len(G) > 1 and G[0][0] == c.active_object else 1; ob, n, img = active_canvas(c)
+        if self.count > 1 and (img is None or not ob.data.uv_layers.active): ob, img = next(((g[0], i) for g in G if (i := canvas_of(g[0])[1]) and g[0].data.uv_layers.active), (ob, None))      # start from one that has a texture
         if img is None or not ob.data.uv_layers.active:
             if c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
             return bpy.ops.pixelation_station.setup('INVOKE_DEFAULT')
@@ -695,7 +720,7 @@ class PXS_OT_unwrap(UVOp, bpy.types.Operator):
         if w and len(w) > 4: self.middle = w[4]
         flat = not w or w[3] == 'FLAT'; self.auto = flat and (not w or len(w) < 6)              # Off to begin with: flat areas that are painted already keep every pixel
         if self.auto: self.middle = 'NONE'
-        self.neat = unwrap.regular(ob.data)
+        self.neat = all(unwrap.regular(g[0].data) for g in G) if self.count > 1 else unwrap.regular(ob.data)
         if self.neat and (not w or w[3] != 'SEAMS'): self.how = 'GRID'
         elif self.how == 'GRID' and not self.neat: self.how = 'SEAMS' if w and w[3] == 'SEAMS' else 'FLAT'
         if self.auto and self.how != 'FLAT': self.middle = 'LINE'
@@ -705,34 +730,80 @@ class PXS_OT_unwrap(UVOp, bpy.types.Operator):
         if self.how != 'GRID': l.prop(self, 'fit')
         if self.how == 'FLAT': l.prop(self, 'angle', text='Flat angle (degrees)')
         l.prop(self, 'middle')
-        q = l.row(); q.active = (self.fit == 'WHOLE' or self.how == 'GRID') and self.middle != 'PIXEL'; q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box()
+        q = l.row(); q.active = (self.fit == 'WHOLE' or self.how == 'GRID') and self.middle != 'PIXEL'; q.prop(self, 'corners'); l.prop(self, 'paint'); b = l.box(); n = getattr(self, 'count', 1)
+        if n > 1: b.label(text='%d selected objects go onto one texture.' % n, icon='UV')
         if getattr(self, 'neat', 0) and self.how != 'GRID': b.label(text='This model has neat rows: try Follow the faces.', icon='INFO')
         if getattr(self, 'now', 0): b.label(text='Now: %.1f pixels per meter (typical)' % self.now)
         if self.paint == 'KEEP': b.label(text='Makes a new texture. The old one stays in the file.')
         else: b.label(text='What is painted will not line up any more.', icon='ERROR')
+    def mid(self): return self.middle != 'NONE' and (self.how != 'FLAT' or self.properties.is_property_set('middle'))
+    def one(self, ob, img, size, keep):
+        """unwrap one object. img: its texture, or None. Returns (width, height, pieces) or None, and what went wrong with the middle: NONE, BENT or nothing"""
+        me = ob.data; whole = self.fit == 'WHOLE' or self.how == 'GRID'; same = False; w, h = img.size if img else (0, 0); mid = self.mid(); mir, part = unwrap.middle(ob) if mid else (None, False); half = .5 if self.middle == 'PIXEL' else 0.
+        if img:                                                                                 # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
+            q = wish(ob, img); k = unwrap.density_of(ob, w, h); same = [round(v, 4) if isinstance(v, float) else v for v in q[:4]] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
+            if same and mir and self.how == 'FLAT': a, b = unwrap.on_middle(ob, w, h, mir, half); same = a == b or bool(q and len(q) > 5 and q[4] == self.middle)
+        r = unwrap.round_unwrap(ob, self.density, mir, not part, size=size, snap=whole, half=half, follow=self.how == 'GRID') if self.how != 'FLAT' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep and img else None, snap=whole, reuse=same, mir=mir, half=half)
+        if r is None: return None, ''
+        if self.corners and whole and not (mir and half): unwrap.snap(me, *r[:2])
+        a, b = unwrap.on_middle(ob, *r[:2], mir, half) if mir else (0, 0); return r, 'NONE' if mid and not mir else 'BENT' if b and a < b * .5 else ''
+    def many(self, c, G):
+        """all selected objects on one texture"""
+        obs = [g[0] for g in G]; every = [o for g in G for o in g]; keep = self.paint == 'KEEP'; img = next((i for o in obs if (i := canvas_of(o)[1]) and o.data.uv_layers.active), None); no = lambda m: (self.report({'ERROR'}, m), {'CANCELLED'})[1]
+        if img is None: return no('No texture here yet: use Quick Setup')
+        for o in obs:
+            if self.how == 'SEAMS' and seamless(o.data): return no('%s has no seams yet: select it and click Auto Seams, or use Edge > Mark Seam in Edit Mode' % o.name)
+            for i in {n.image for k in o.material_slots if (n := canvas_node(k.material))} if keep else (img,):
+                if problem(i): return no('%s: %s' % (o.name, problem(i)))
+        S = {}; made = []; bare = []; copies = []; seen = set(); bent = {}
+        for o in obs:
+            for k in o.material_slots if keep else ():
+                n = canvas_node(k.material)
+                if n and n.image not in S: S[n.image] = attach(n.image, o); S[n.image].flush(True)
+        if not keep: S[img] = attach(img, next(o for o in obs if canvas_of(o)[1] == img)); S[img].flush(True)
+        for g in G:                                                                             # linked duplicates with other materials need UVs of their own
+            if g[0].data in seen:
+                d = g[0].data; n = d.copy(); copies.append((g, d, n))
+                for o in g: o.data = n
+            seen.add(g[0].data)
+        for o in obs:
+            if not o.data.uv_layers.active: o.data.uv_layers.new(name='UVMap'); unwrap.set_uv(o.data, np.zeros(len(o.data.loops) * 2)); made.append(o)
+            if keep and not len(o.material_slots): o.data.materials.append(None); bare.append(o)
+        was = geo_state(every, img)
+        def one(o): r, bent[o] = self.one(o, None if o in made else canvas_of(o)[1], None, keep); return r
+        r = None
+        try: r = unwrap.together(obs, one, None if keep else tuple(img.size))
+        finally:
+            if r is None:                                                                       # leave everything as it was
+                for o in made: o.data.uv_layers.remove(o.data.uv_layers.active)
+                for o in bare: o.data.materials.pop()
+                for g, d, n in copies:
+                    for o in g: o.data = d
+                    bpy.data.meshes.remove(n)
+        if r is None: return no('Together these %d objects need a texture over 4096 px: lower the pixels per meter' % len(obs) if keep else 'These %d objects do not fit this texture together: lower the pixels per meter, or choose to move the painting' % len(obs))
+        W, H, n = r; new = img; msg = '%d objects on one %d x %d texture, %d pieces, %.1f pixels per meter' % (len(every), W, H, n, unwrap.density_of(obs[0], W, H))
+        for k, t in (('NONE', 'No middle found on %s'), ('BENT', 'The middle is bent or slanted on %s')):
+            L = [o.name for o in obs if bent[o] == k]
+            if L: msg += '. ' + t % (', '.join(L[:3]) + (' and %d more' % (len(L) - 3) if len(L) > 3 else ''))
+        if keep:
+            close(); new, more = carry_all(G, was['uv'], W, H, S, img); msg += more
+            for i in S: show_image(i, new)
+        wish(every, new, [self.density, self.angle, self.fit, self.how, self.middle if self.mid() else 'NONE', 1]); s = fresh(c)
+        if s is None or s.img != new: s = attach(new, next(o for o in every if canvas_of(o)[1] == new))
+        log_geo(c, s, was, geo_state(every, new)); s.unsaved |= keep; self.report({'INFO'}, msg); return {'FINISHED'}
     def run(self, c, ed):
+        G = group(c)
+        if len(G) > 1 and G[0][0] == c.active_object: return self.many(c, G)
         ob, node, img = active_canvas(c); me = ob.data
         if img is None or not me.uv_layers.active: self.report({'ERROR'}, 'No texture here yet: use Quick Setup'); return {'CANCELLED'}
-        if self.how == 'SEAMS' and not any(e.use_seam for e in me.edges):
-            n = {}
-            for p in me.polygons:
-                for k in p.edge_keys: n[k] = n.get(k, 0) + 1
-            if all(v > 1 for v in n.values()): self.report({'ERROR'}, 'Mark some seams first: click Auto Seams, or use Edge > Mark Seam in Edit Mode'); return {'CANCELLED'}
+        if self.how == 'SEAMS' and seamless(me): self.report({'ERROR'}, 'Mark some seams first: click Auto Seams, or use Edge > Mark Seam in Edit Mode'); return {'CANCELLED'}
         s, m = ensure(c)
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
-        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; size = None if keep else (w, h); whole = self.fit == 'WHOLE' or self.how == 'GRID'; q = wish(ob, img); k = unwrap.density_of(ob, w, h)
-        # nothing new asked for: keep every painted pixel. Otherwise the size that was typed counts
-        same = [round(v, 4) if isinstance(v, float) else v for v in q[:4]] == [round(self.density, 4), round(self.angle, 4), self.fit, self.how] if q else whole and (abs(self.density - round(k, 1)) < 1e-3 or abs(self.density - k) < .004 * k)
-        mid = self.middle != 'NONE' and (self.how != 'FLAT' or self.properties.is_property_set('middle')); mir, part = unwrap.middle(ob) if mid else (None, False); half = .5 if self.middle == 'PIXEL' else 0.
-        if same and mir and self.how == 'FLAT': a, b = unwrap.on_middle(ob, w, h, mir, half); same = a == b or bool(q and len(q) > 5 and q[4] == self.middle)
-        r = unwrap.round_unwrap(ob, self.density, mir, not part, size=size, snap=whole, half=half, follow=self.how == 'GRID') if self.how != 'FLAT' else unwrap.pixel_unwrap(ob, self.density, self.angle, size=size, like=(w, h) if keep else None, snap=whole, reuse=same, mir=mir, half=half)
+        s.flush(True); keep = self.paint == 'KEEP'; was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; mid = self.mid()
+        r, bent = self.one(ob, img, None if keep else (w, h), keep)
         if r is None: unwrap.set_uv(me, old); self.report({'ERROR'}, 'Needs a texture over 4096 px: lower the pixels per meter' if keep else 'Does not fit this texture: lower the pixels per meter, or choose to move the painting'); return {'CANCELLED'}
         W, H, n = r
-        if self.corners and whole and not (mir and half): unwrap.snap(me, W, H)
-        msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H) + ('. No middle found: the two sides of this model differ' if mid and not mir else ''); new = img
-        if mir:
-            a, b = unwrap.on_middle(ob, W, H, mir, half)
-            if b and a < b * .5: msg += '. The middle is bent or slanted in most places, so it could not sit on the grid there'
+        msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H) + {'NONE': '. No middle found: the two sides of this model differ', 'BENT': '. The middle is bent or slanted in most places, so it could not sit on the grid there'}.get(bent, ''); new = img
         if keep:
             layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
         wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle if mid else 'NONE', 1]); s = fresh(c)
@@ -789,15 +860,10 @@ class PXS_OT_flow(UVOp, bpy.types.Operator):
 class Same:
     """stands in for unwrap.Mover when nothing has to move: every pixel stays where it is, also the ones this object does not use"""
     def move(self, a, W, H, mats, fill, normal=False): return a.copy()
-def carry(ob, canvas, old, W, H, layers, active, s, tag='unwrapped'):
-    """copies of the object's materials and textures, rearranged to fit its new UVs. Without old UVs they are exact copies"""
-    uids = [i.uid for i in canvas.pixelation_station.layers]; mv = unwrap.Mover(ob.data, old) if old is not None else Same(); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
-    for i, m in enumerate(slots):
-        for n in (m.node_tree.nodes if m and m.node_tree else ()):
-            if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
-            bad += n.type == 'GROUP' and any(k.type == 'TEX_IMAGE' for k in (n.node_tree.nodes if n.node_tree else ()))
-    bumps = set()
-    for m in slots:
+def bumpy(mats):
+    """images that these materials use as normal maps"""
+    out = set()
+    for m in mats:
         for n in (m.node_tree.nodes if m and m.node_tree else ()):
             if n.type != 'TEX_IMAGE': continue
             todo = [l.to_node for o in n.outputs for l in o.links]; seen = set()
@@ -805,23 +871,32 @@ def carry(ob, canvas, old, W, H, layers, active, s, tag='unwrapped'):
                 k = todo.pop()
                 if k.name in seen: continue
                 seen.add(k.name)
-                if k.type == 'NORMAL_MAP': bumps.add(n.image)
+                if k.type == 'NORMAL_MAP': out.add(n.image)
                 elif not k.type.startswith('BSDF'): todo += [l.to_node for o in k.outputs for l in o.links]
-    new = {}
-    def fresh_name(n, pool):
-        n = re.sub(r'\.\d{3}$', '', n); b, x = os.path.splitext(n); b, x = (b, x) if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else (n, ''); b = re.sub(r'_%s(_\d+)?$' % tag, '', b) + '_' + tag; k = b + x; i = 2
-        while k in pool: k = '%s_%d%s' % (b, i, x); i += 1
-        return k
+    return out
+def fresh_name(n, pool, tag):
+    n = re.sub(r'\.\d{3}$', '', n); b, x = os.path.splitext(n); b, x = (b, x) if x.lower() in {'.png', '.tga', '.jpg', '.tif', '.bmp'} else (n, ''); b = re.sub(r'_%s(_\d+)?$' % tag, '', b) + '_' + tag; k = b + x; i = 2
+    while k in pool: k = '%s_%d%s' % (b, i, x); i += 1
+    return k
+def carry(ob, canvas, old, W, H, layers, active, s, tag='unwrapped'):
+    """copies of the object's materials and textures, rearranged to fit its new UVs. Without old UVs they are exact copies"""
+    uids = [i.uid for i in canvas.pixelation_station.layers]; mv = unwrap.Mover(ob.data, old) if old is not None else Same(); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
+    for i, m in enumerate(slots):
+        for n in (m.node_tree.nodes if m and m.node_tree else ()):
+            if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
+            bad += n.type == 'GROUP' and any(k.type == 'TEX_IMAGE' for k in (n.node_tree.nodes if n.node_tree else ()))
+    bumps = bumpy(slots)
+    new = {}; name = lambda n, pool: fresh_name(n, pool, tag)
     for im, ids in use.items():
         if im.source == 'TILED' or im.is_float or not im.size[0]: bad += 1; continue
         w2, h2 = max(1, round(W * im.size[0] / w)), max(1, round(H * im.size[1] / h))
         if max(w2, h2) > 8192: bad += 1; continue
-        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixelation_station.painted = im.pixelation_station.painted; new[im] = k
+        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixelation_station.painted = im.pixelation_station.painted; new[im] = k
     k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
     if len(layers) > 1 or s.mbase or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
         p = k.pixelation_station
         for q, d in layers:
-            it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
+            it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else usual(session.read(canvas)))); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
         p.active = active; p.check = session.checksum(session.read(k)); z = {}
         for n, a in s.mbase.items():
             im = bpy.data.images.get(n)
@@ -840,12 +915,101 @@ def carry(ob, canvas, old, W, H, layers, active, s, tag='unwrapped'):
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
-            m.use_fake_user |= old is not None; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name, bpy.data.materials)
+            m.use_fake_user |= old is not None; c = mats[m] = m.copy(); c.use_fake_user = False; c.name = name(m.name, bpy.data.materials)
             for n in c.node_tree.nodes:
                 if n.type == 'TEX_IMAGE' and n.image in new: n.image = new[n.image]
         ob.material_slots[i].material = mats[m]
     if old is None: return k, '. %d textures copied' % len(new) + ('. %d could not be copied and stay shared' % bad if bad else '')
     return k, '. %d textures moved along' % len(new) + ('. %d could not be moved' % bad if bad else '')
+
+def usual(a): return [int(v) for v in np.median(a.reshape(-1, 4), 0)]
+def carry_all(G, olds, W, H, S, canvas):
+    """like carry(), for several objects with textures of their own: everything goes to its new place on one color texture. G: from group(), olds: {object name: UVs before},
+    S: {color texture: its session}. The other maps keep a texture per material, arranged the same way. Objects without a texture start with the plain color of their material"""
+    META = ('name', 'visible', 'opacity', 'mode', 'locked'); BASE = dict(name='Base', visible=True, opacity=1., mode='NORMAL', locked=False); units = []; stack = []; flat = {}; bad = 0; clear = np.zeros((1, 1, 4), np.uint8)
+    def join(src, L):
+        """add the layers of one texture. Layers with the same name and settings become one, and the order of each texture stays"""
+        out = []; at = -1
+        for meta, _ in L:
+            j = next((j for j in range(at + 1, len(stack)) if stack[j]['meta'] == meta), None); out.append(None if j is None else stack[j]); at = at if j is None else j
+        for i in range(len(L) - 1, -1, -1):                                                     # the others go right below the next one of this texture, or on top
+            if out[i] is None: k = next((j for j, q in enumerate(stack) if i + 1 < len(L) and q is out[i + 1]), len(stack)); out[i] = dict(meta=L[i][0], data={}); stack.insert(k, out[i])
+            out[i]['data'][src] = L[i][1]
+        return out
+    lay = {}                                                                                    # {texture: [its layers in the stack]}
+    for im in sorted(S, key=lambda i: i != canvas): lay[im] = join(im, [({k: getattr(i, k) for k in META}, S[im].data[i.uid]) for i in im.pixelation_station.layers])
+    for g in G:                                                                                 # a unit: the faces of one object that show the same color texture
+        ob = g[0]; mv = unwrap.Mover(ob.data, olds[ob.name]); mv.mi = np.clip(mv.mi, 0, len(ob.material_slots) - 1); by = {}
+        for i, k in enumerate(ob.material_slots):
+            n = canvas_node(k.material); src = n.image if n else None
+            if src is None:
+                b = maps.shader(k.material); v = b.inputs['Base Color'].default_value if b else k.material.diffuse_color if k.material else None
+                src = tuple(int(round(min(max(12.92 * x if x <= .0031308 else 1.055 * x ** (1 / 2.4) - .055, 0), 1) * 255)) for x in v[:3]) if v else (153, 156, 158)
+                if src not in flat: flat[src] = np.array([[[*src, 255]]], np.uint8); lay[src] = join(src, [(dict(BASE), flat[src])])
+            by.setdefault(src, set()).add(i)
+        units += [(mv, src, ids, ob) for src, ids in by.items()]
+    mats = {k.material for g in G for k in g[0].material_slots if k.material}; bumps = bumpy(mats); use = {}; ratio = {}; new = {}
+    for m in mats: bad += sum(n.type == 'GROUP' and any(k.type == 'TEX_IMAGE' for k in (n.node_tree.nodes if n.node_tree else ())) for n in (m.node_tree.nodes if m.node_tree else ()))
+    for mv, src, ids, ob in units:
+        for i in ids if src in S else ():
+            for n in ob.material_slots[i].material.node_tree.nodes:
+                if n.type != 'TEX_IMAGE' or not n.image or n.image == src: continue
+                q = use.setdefault(n.image, []); u = next((u for u in q if u[0] is mv and u[1] == src), None); r = [n.image.size[k] / src.size[k] for k in (0, 1)]; ratio[n.image] = [max(x) for x in zip(ratio.get(n.image, r), r)]
+                if u: u[2].add(i)
+                else: q.append((mv, src, {i}))
+    def image(im, w, h, a): k = bpy.data.images.new(fresh_name(im.name, bpy.data.images, 'unwrapped'), w, h, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, a); k.pack(); session.POOL.pop(k.name, None); return k
+    pix = {**{im: session.read(im) for im in S}, **flat}; new_canvas = image(canvas, W, H, unwrap.paste([(mv, pix[src], ids) for mv, src, ids, _ in units], W, H, usual(pix[canvas]))); new_canvas.pixelation_station.painted = any(i.pixelation_station.painted for i in S)
+    for im, parts in use.items():
+        w2, h2 = [max(1, round(s * r)) for s, r in zip((W, H), ratio[im])]
+        if im.source == 'TILED' or im.is_float or not im.size[0] or max(w2, h2) > 8192: bad += 1; continue
+        a = session.read(im); new[im] = image(im, w2, h2, unwrap.paste([(mv, a, ids) for mv, _, ids in parts], w2, h2, (128, 128, 255, 255) if im in bumps else usual(a), im in bumps)); new[im].pixelation_station.painted = im.pixelation_station.painted
+    if len(stack) > 1 or any(s.mbase for s in S.values()) or any(not q['meta']['visible'] or q['meta']['opacity'] < 1 for q in stack):
+        p = new_canvas.pixelation_station; z = {}
+        for j, q in enumerate(stack):
+            it = session.Session.new_item(p, q['meta']['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st
+            session.write(st, unwrap.paste([(mv, q['data'].get(src, clear), ids) for mv, src, ids, _ in units], W, H, usual(pix[canvas]) if j == 0 else (0, 0, 0, 0))); st.pack(); session.QUIET[0] = True
+            for k in META[1:]: setattr(it, k, q['meta'][k])
+            session.QUIET[0] = False
+        place = lambda im, uid: next(j for j, q in enumerate(stack) if q is lay[im][[i.uid for i in im.pixelation_station.layers].index(uid)])
+        p.active = place(canvas, S[canvas].item().uid); p.check = session.checksum(session.read(new_canvas))
+        for im, m2 in new.items():
+            n = im.name; own = list(dict.fromkeys(src for _, src, _ in use[im] if n in S[src].mbase)); w2, h2 = m2.size
+            if not own: continue
+            a = session.read(im); base = {src: S[src].mbase[n] if src in own else a for _, src, _ in use[im]}; high = any(S[i].relief(n) for i in own)
+            z['b|' + m2.name] = unwrap.paste([(mv, base[src], ids) for mv, src, ids in use[im]], w2, h2, (128, 128, 255, 255) if im in bumps else usual(base[own[0]]), im in bumps)
+            z['r|' + m2.name] = np.array(sorted({place(i, u) for i in own for u in S[i].root[n] if u in {k.uid for k in i.pixelation_station.layers}}), np.int32)
+            if any(n in S[i].dx for i in own): z['d|' + m2.name] = np.zeros(1)
+            c = next((S[i].neutral[n] for i in own if n in S[i].neutral), None)
+            if c is not None: z['u|' + m2.name] = np.array(c, np.uint8)
+            if high: z['n|' + m2.name] = np.zeros(1)
+            data = {}                                                                          # {layer in the stack: {texture: what is painted in this map}}
+            for i in own:
+                for k in i.pixelation_station.layers:
+                    d = S[i].mdata.get(k.uid, {}).get(n)
+                    if d is not None and (d.ndim == 2) == high and session.used(d): data.setdefault(place(i, k.uid), {})[i] = d
+            for j, D in data.items():
+                if high:
+                    f = lambda d: np.dstack([d >> 8, d & 255, d * 0, d * 0]).astype(np.uint8); none = np.array([[[128, 0, 0, 0]]], np.uint8); D = {i: f((d.astype(np.int32) + 32768).astype(np.uint16)) for i, d in D.items()}
+                    v = unwrap.paste([(mv, D.get(src, none), ids) for mv, src, ids in use[im]], w2, h2, (128, 0, 0, 0)).astype(np.int32); z['l|%d|%s' % (j, m2.name)] = (v[..., 0] * 256 + v[..., 1] - 32768).astype(np.int16)
+                else: z['l|%d|%s' % (j, m2.name)] = np.dstack([unwrap.paste([(mv, np.dstack([D[src][..., o:o + 3], np.full(D[src].shape[:2], 255, np.uint8)]) if src in D else clear, ids) for mv, src, ids in use[im]], w2, h2, (0, 0, 0, 0))[..., :3] for o in (0, 3)])
+        if z: new_canvas['pixelation_station_maps'] = session.pack(z); session.link_maps(new_canvas, [q[2:] for q in z if q[:2] == 'b|'])
+    done = {}
+    def dressed(m):
+        """the same material with the new textures"""
+        if m not in done:
+            n = canvas_node(m)
+            if n is None and maps.shader(m) is None: done[m] = done[None] if None in done else plain('M_%s' % G[0][0].name, new_canvas); done.setdefault(None, done[m]); return done[m]
+            src = n.image if n else None; m.use_fake_user = True; c = done[m] = m.copy(); c.use_fake_user = False; c.name = fresh_name(m.name, bpy.data.materials, 'unwrapped')
+            for k in c.node_tree.nodes:
+                if k.type == 'TEX_IMAGE' and k.image: k.image = new_canvas if k.image == src else new.get(k.image, k.image)
+            if n is None: hang(c, new_canvas)
+            else: canvas_node(c).interpolation = 'Closest'
+        return done[m]
+    for g in G:
+        want = [dressed(k.material) for k in g[0].material_slots]
+        for o in g:
+            for k, m in zip(o.material_slots, want): k.material = m
+    return new_canvas, ('. %d textures moved along' % (len(S) + len(new))) + ('. %d could not be moved' % bad if bad else '')
 
 def sharers(ob, img):
     """the other objects that show the same color texture"""

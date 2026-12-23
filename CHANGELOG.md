@@ -6,6 +6,13 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-23
+### Added
+- **Pixel Unwrap** with several models selected puts all of them on one UV map and one texture. Painting, layers and maps of every model move along, and models without a texture start with the color of their material
+- **Quick Setup** with several models selected gives them one shared texture and material
+### Fixed
+- Undo and then redo of an unwrap no longer adds an "Edited outside" layer
+
 ## [0.16.0] - 2026-12-22
 ### Added
 - Select: **Shift+drag** adds another box to the selection, so it can have any shape. Shift+click adds one pixel. Works on the model and in the Image Editor
