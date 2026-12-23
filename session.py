@@ -703,22 +703,32 @@ class Session:
         base = np.floor(U.mean(0) / (s.W, s.H)) * (s.W, s.H)
         for cx, cy in ((x, y), (x + w, y), (x + w, y + hh), (x, y + hh)): k = np.linalg.solve(A, np.array((cx, cy), float) + base - U[0]); out.append(tuple(P[0] + k[0] * (P[1] - P[0]) + k[1] * (P[2] - P[0]) + off))
         return out
+    def sel_edges(s):
+        """outline of the selection in texels, straight runs as one line: (n, 2, 2)"""
+        k = getattr(s, '_edges', None)
+        if k and k[0] is s.sel: return k[1]
+        x0, y0, x1, y1 = s.sel_box; m = np.pad(s.sel[y0:y1, x0:x1], 1); out = []
+        for flip in (False, True):
+            g = m.T if flip else m; e = np.pad((g[1:-1, 1:] != g[1:-1, :-1]).T, ((0, 0), (1, 1))); c, a = np.nonzero(e[:, 1:] & ~e[:, :-1]); _, b = np.nonzero(~e[:, 1:] & e[:, :-1])      # c: which line, a to b: along it
+            q = np.stack([np.stack([c, a], 1), np.stack([c, b], 1)], 1); out.append(q[..., ::-1] if flip else q)
+        L = (np.concatenate(out) + (x0, y0)).astype(float); s._edges = (s.sel, L); return L
     def box_lines(s):
-        """the selection box drawn over the faces it covers"""
-        if getattr(s, '_box', None) and s._box[0] == s.sel_box and s._box[1] is s.UV: return s._box[2]
-        x0, y0, x1, y1 = s.sel_box; out = []; eps = np.ptp(s.V, axis=0).max() * 8e-4; lo, hi = s.UV.min(1), s.UV.max(1)
+        """the outline of the selection drawn over the faces it covers"""
+        k = getattr(s, '_box', None)
+        if k and k[0] is s.sel and k[1] is s.UV: return k[2]
+        L = s.sel_edges(); a0, b0 = L.min(1), L.max(1); x0, y0, x1, y1 = s.sel_box; out = [np.zeros((0, 3))]; eps = np.ptp(s.V, axis=0).max() * 8e-4; lo, hi = s.UV.min(1), s.UV.max(1)
         for i in np.flatnonzero(s.ok & (lo[:, 0] <= x1) & (hi[:, 0] >= x0) & (lo[:, 1] <= y1) & (hi[:, 1] >= y0)):
-            U = s.UV[i]; A = np.stack([U[1] - U[0], U[2] - U[0]], 1); d = np.linalg.det(A)
-            if abs(d) < 1e-9: continue
-            I = np.linalg.inv(A); Q = s.V[s.T[i]] + s.N[i] * eps
-            for a, b in (((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)), ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))):
-                p, q = I @ (np.array(a, float) - U[0]), I @ (np.array(b, float) - U[0]); t0, t1 = 0., 1.
-                for f, g in ((p[0], q[0]), (p[1], q[1]), (1 - p.sum(), 1 - q.sum())):            # clip to the triangle
-                    if f < 0 and g < 0: t0, t1 = 1., 0.
-                    elif f < 0: t0 = max(t0, f / (f - g))
-                    elif g < 0: t1 = min(t1, f / (f - g))
-                if t1 - t0 > 1e-6: out += [tuple(Q[0] + k[0] * (Q[1] - Q[0]) + k[1] * (Q[2] - Q[0])) for k in (p + (q - p) * t0, p + (q - p) * t1)]
-        s._box = (s.sel_box, s.UV, out); return out
+            U = s.UV[i]; A = np.stack([U[1] - U[0], U[2] - U[0]], 1)
+            if abs(np.linalg.det(A)) < 1e-9: continue
+            E = L[((a0 <= hi[i]) & (b0 >= lo[i])).all(1)]
+            if not len(E): continue
+            K = (E - U[0]) @ np.linalg.inv(A).T; p, q = K[:, 0], K[:, 1]; f, g = (np.column_stack([v, 1 - v.sum(1)]) for v in (p, q)); d = np.where(f == g, 1, f - g)      # clip to the triangle
+            t0 = np.where((f < 0) & (g >= 0), f / d, 0).max(1); t1 = np.where((g < 0) & (f >= 0), f / d, 1).min(1); ok = ~((f < 0) & (g < 0)).any(1) & (t1 - t0 > 1e-6)
+            k = np.stack([p + (q - p) * t0[:, None], p + (q - p) * t1[:, None]], 1)[ok].reshape(-1, 2); Q = s.V[s.T[i]] + s.N[i] * eps; out.append(Q[0] + k[:, :1] * (Q[1] - Q[0]) + k[:, 1:] * (Q[2] - Q[0]))
+        s._box = (s.sel, s.UV, np.concatenate(out).astype(np.float32)); return s._box[2]
+    def sel_pixels(s, a):
+        """copy of the selected part of a picture; what is not selected is see-through"""
+        x0, y0, x1, y1 = s.sel_box; a = a[y0:y1, x0:x1].copy(); a[~s.sel[y0:y1, x0:x1]] = 0; return a
     def grid_lines(s, cap=160000):
         if s.grid is None:
             out = []; eps = np.ptp(s.V, axis=0).max() * 4e-4

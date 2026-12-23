@@ -6,11 +6,11 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.15.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.16.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.15.0.zip`](dist/pixelation_station-0.15.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.16.0.zip`](dist/pixelation_station-0.16.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
@@ -156,7 +156,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 | Normal | J | Like Shade, for the normal map: left button raises, right button presses in |
 | Stamp | K | Places one of your stamps, a built-in one (biohazard, bolt, bolted plate, vent, hazard stripes, arrow) or copied pixels |
 | Pick | I | Picks a color (Alt+click works in every tool) |
-| Select | M | Box selection; painting stays inside it |
+| Select | M | Box selection; painting stays inside it. Shift+drag adds more boxes for any shape you like |
 
 ### Stamps
 - Their own **Stamps** tab in the sidebar of the 3D View and Image Editor
@@ -251,6 +251,7 @@ Each layer keeps its own roughness, metallic, emission and normals. Hide a layer
 | Key | Does |
 |---|---|
 | Left / right button | Main / second color |
+| Shift+drag with Select | Add to the selection. Shift+click adds one pixel |
 | [ and ] | Brush size |
 | X | Swap colors |
 | Ctrl+C, Ctrl+X, Delete, Ctrl+D | Copy, cut, clear, deselect the selection |

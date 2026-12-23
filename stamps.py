@@ -218,13 +218,13 @@ class PXS_OT_stamp_discard(Op, bpy.types.Operator):
     def invoke(self, c, e): return c.window_manager.invoke_confirm(self, e)
     def execute(self, c): close_canvas(self.img); return {'FINISHED'}
 class PXS_OT_stamp_select(Op, bpy.types.Operator):
-    """Save the pixels inside the selection box as a new stamp"""
+    """Save the selected pixels as a new stamp"""
     bl_idname = 'pixelation_station.stamp_select'; bl_label = 'Save as Stamp'
     name: StringProperty(name='Name', default='My stamp', maxlen=60); take: EnumProperty(name='Take', items=[('SEEN', 'What you see', 'All layers together'), ('LAYER', 'This layer only', 'Only what is painted on the active layer, so the stamp can be see-through')])
     def grab(self):
         s = session.S
         if s is None or s.sel is None or s.img is None: return None
-        x0, y0, x1, y1 = s.sel_box; a = (s.cur if self.take == 'LAYER' and len(s.img.pixelation_station.layers) > 1 else s.out)[y0:y1, x0:x1].copy()
+        a = s.sel_pixels(s.cur if self.take == 'LAYER' and len(s.img.pixelation_station.layers) > 1 else s.out)
         m = a[..., 3] > 0
         if not m.any(): return a[:0]
         ys, xs = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0)); return a[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1]                 # cut off empty edges

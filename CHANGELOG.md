@@ -6,6 +6,13 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-22
+### Added
+- Select: **Shift+drag** adds another box to the selection, so it can have any shape. Shift+click adds one pixel. Works on the model and in the Image Editor
+### Changed
+- The selection outline, Copy, Cut and Save as Stamp follow the exact shape of the selection
+- Esc while dragging a selection brings back the one you had
+
 ## [0.15.0] - 2026-12-22
 ### Added
 - **Filters** tab in the sidebar of the 3D View and Image Editor, next to Pixelation Station and Stamps, with 14 filters for the active layer:

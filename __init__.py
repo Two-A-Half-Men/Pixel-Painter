@@ -22,7 +22,7 @@ TRUCK = '''0f2229 17343c 22505a 33717a 559097 8dbcb8  2c3038 4a5058 6f767d 969c9
 2a1512 4a2318 74361c a04f22 c87533 e09a52  2a2410 5a4a14 94781a c9a227 e8c94a f8e68a  2a0a10 4e0f16 7f1a1c b02a22 d9493a f58a6a'''
 GREYS = '000000 1c1c1c 383838 555555 717171 8d8d8d aaaaaa c6c6c6 e2e2e2 ffffff'
 TOOLS = [('PENCIL', 'Pencil', 'Draw pixels (B)', 'GREASEPENCIL', 0), ('ERASER', 'Eraser', 'Erase to transparent, showing the layer below (E)', 'X', 1), ('LINE', 'Line', 'Drag a straight line (L)', 'IPO_LINEAR', 2), ('RECT', 'Rectangle', 'Drag a rectangle (U)', 'MESH_PLANE', 3), ('ELLIPSE', 'Ellipse', 'Drag an ellipse (O)', 'MESH_CIRCLE', 4),
-         ('FILL', 'Fill', 'Fill an area (G)', 'IMAGE', 5), ('SHADE', 'Shade', 'Left button lighter, right button darker, along the palette ramp (H)', 'SHADING_RENDERED', 6), ('NORMAL', 'Normal', 'Like Shade, but for the normal map: left button raises, right button presses in, one step per stroke (J)', 'NORMALS_FACE', 10), ('STAMP', 'Stamp', 'Place a stamp or what you copied (K)', 'IMAGE_DATA', 7), ('PICK', 'Pick', 'Pick a color (I, or Alt+click)', 'EYEDROPPER', 8), ('SELECT', 'Select', 'Drag a box; painting then stays inside it (M)', 'SELECT_SET', 9)]
+         ('FILL', 'Fill', 'Fill an area (G)', 'IMAGE', 5), ('SHADE', 'Shade', 'Left button lighter, right button darker, along the palette ramp (H)', 'SHADING_RENDERED', 6), ('NORMAL', 'Normal', 'Like Shade, but for the normal map: left button raises, right button presses in, one step per stroke (J)', 'NORMALS_FACE', 10), ('STAMP', 'Stamp', 'Place a stamp or what you copied (K)', 'IMAGE_DATA', 7), ('PICK', 'Pick', 'Pick a color (I, or Alt+click)', 'EYEDROPPER', 8), ('SELECT', 'Select', 'Drag a box; painting then stays inside it. Shift+drag adds another box to it (M)', 'SELECT_SET', 9)]
 KEYS = dict(PENCIL='B', ERASER='E', LINE='L', RECT='U', ELLIPSE='O', FILL='G', SHADE='H', NORMAL='J', STAMP='K', PICK='I', SELECT='M')
 ERR = []                                                                                     # drawing errors, readable for debugging
 icons = None
@@ -190,7 +190,7 @@ def sym_known(o):
 class PXS_OT_stroke(bpy.types.Operator):
     """Paint with the chosen tool"""
     bl_idname = 'pixelation_station.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
-    second: BoolProperty(options={'SKIP_SAVE'}); pick: BoolProperty(options={'SKIP_SAVE'})
+    second: BoolProperty(options={'SKIP_SAVE'}); pick: BoolProperty(options={'SKIP_SAVE'}); more: BoolProperty(options={'SKIP_SAVE'})
     @classmethod
     def poll(cls, c): return c.area and c.area.type in {'VIEW_3D', 'IMAGE_EDITOR'} and c.region and c.region.type == 'WINDOW'
     def find(self, xy):
@@ -285,6 +285,7 @@ class PXS_OT_stroke(bpy.types.Operator):
         for k in c.selected_objects: k.select_set(False)
         ob.select_set(True); c.view_layer.objects.active = ob
     def invoke(self, c, e):
+        if self.more and P(c).tool != 'SELECT': return {'PASS_THROUGH'}                            # Shift+drag only means something to Select
         if c.area.type == 'VIEW_3D' and not (self.pick and P(c).stay):
             m = self.under(c, (e.mouse_region_x, e.mouse_region_y))
             if m: self.report({'WARNING'}, m); return {'CANCELLED'}
@@ -293,7 +294,7 @@ class PXS_OT_stroke(bpy.types.Operator):
         p = P(c); t = 'PICK' if self.pick else p.tool; self.t = t; self.btn = e.type; self.c = c; self.s = s; self.p = p; self.region = c.region; self.two_d = c.area.type == 'IMAGE_EDITOR'; self.ob = None if self.two_d else s.ob; self.rv = c.region_data; self.inv = s.ob.matrix_world.inverted_safe() if s.ob else None; xy = (e.mouse_region_x, e.mouse_region_y); self.parts = {self.ob.name: s} if self.ob else {}; self.multi = not self.two_d and self.ob is not None and (t == 'PICK' or p.stay); h = self.find(xy); self.multi = False; self.start = self.last = xy; self.h0 = self.prev = h
         if t == 'SELECT':
             if h is None: return {'CANCELLED'}
-            self.sel(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
+            self.old = (s.sel, s.sel_box) if s.sel is not None else (None, None); self.sel(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
         if h is None and not self.two_d and t not in {'LINE', 'PENCIL', 'ERASER', 'SHADE', 'NORMAL'}: return {'CANCELLED'}
         if t == 'PICK':
             self.multi = not self.two_d; self.do_pick(h); c.window_manager.modal_handler_add(self); return {'RUNNING_MODAL'}
@@ -318,7 +319,10 @@ class PXS_OT_stroke(bpy.types.Operator):
         s = h.s if h and h.s else self.s
         if h and 0 <= h.x < s.W and 0 <= h.y < s.H and s.out[h.y, h.x, 3]: setattr(self.p, 'second' if self.second else 'main', s.out[h.y, h.x, :3] / 255)
     def sel(self, h):
-        s = self.s; a, b = self.h0, h; x0, x1 = sorted((a.x, b.x)); y0, y1 = sorted((a.y, b.y)); x0, y0 = max(x0, 0), max(y0, 0); m = np.zeros((s.H, s.W), bool); m[y0:max(y1, 0) + 1, x0:max(x1, 0) + 1] = True; s.sel = m if m.any() else None; s.sel_box = (x0, y0, min(max(x1, 0) + 1, s.W), min(max(y1, 0) + 1, s.H))
+        """select the box from the first pixel to this one, on top of what was selected with Shift"""
+        s = self.s; a, b = self.h0, h; x0, x1 = sorted((a.x, b.x)); y0, y1 = sorted((a.y, b.y)); m = self.old[0].copy() if self.more and self.old[0] is not None else np.zeros((s.H, s.W), bool); m[max(y0, 0):max(y1 + 1, 0), max(x0, 0):max(x1 + 1, 0)] = True
+        if not m.any(): s.sel = None; return
+        ys, xs = np.flatnonzero(m.any(1)), np.flatnonzero(m.any(0)); s.sel_box = (int(xs[0]), int(ys[0]), int(xs[-1]) + 1, int(ys[-1]) + 1); s.sel = m
     def again(self):
         for k in self.sessions():
             if k.st: k.reset_stroke()
@@ -379,11 +383,14 @@ class PXS_OT_stroke(bpy.types.Operator):
             self.last = xy; redraw(); return {'RUNNING_MODAL'}
         if e.type == self.btn and e.value == 'RELEASE':
             if self.t in {'PICK', 'SELECT'}:
-                if self.t == 'SELECT' and self.start == self.last: s.sel = None
+                if self.t == 'SELECT' and self.start == self.last and not self.more: s.sel = None            # a click deselects, Shift+click adds one pixel
                 redraw(); return {'FINISHED'}
             return self.done(c)
         if e.type == 'ESC' and e.value == 'PRESS':
             self.drop()
+            if self.t == 'SELECT':
+                s.sel = self.old[0]
+                if s.sel is not None: s.sel_box = self.old[1]
             self.untime(c); redraw(); return {'CANCELLED'}
         return {'RUNNING_MODAL'}
     def drop(self):
@@ -517,8 +524,7 @@ class PXS_OT_clip(Base, bpy.types.Operator):
     def execute(self, c):
         s = session.S
         if s is None or s.sel is None: self.report({'INFO'}, 'Drag a box with the Select tool first'); return {'CANCELLED'}
-        x0, y0, x1, y1 = s.sel_box
-        if self.do in {'COPY', 'CUT'}: session.CLIP[0] = s.cur[y0:y1, x0:x1].copy(); P(c).stamp_id = 'COPY'; P(c).rot = 0; P(c).flip = False
+        if self.do in {'COPY', 'CUT'}: session.CLIP[0] = s.sel_pixels(s.cur); P(c).stamp_id = 'COPY'; P(c).rot = 0; P(c).flip = False
         if self.do in {'CUT', 'CLEAR'}:
             if not s.begin([0, 0, 0, 0], True, keep_inside=False): self.report({'WARNING'}, 'This layer is locked or hidden'); return {'CANCELLED'}
             ys, xs = np.nonzero(s.sel); s.put(xs, ys)
@@ -960,7 +966,7 @@ class PXS_OT_start(bpy.types.Operator):
 
 # ---------------------------------------------------------------- toolbar tools
 def kmi(op, key, props=(), **mod): return (op, dict(type=key, value='PRESS', **mod), {'properties': list(props)} if props else None)
-KEYMAP = tuple([kmi('pixelation_station.stroke', 'LEFTMOUSE', [('pick', True)], alt=True), kmi('pixelation_station.stroke', 'LEFTMOUSE'), kmi('pixelation_station.stroke', 'RIGHTMOUSE', [('second', True)]), kmi('pixelation_station.swap', 'X'), kmi('pixelation_station.size', 'LEFT_BRACKET', [('by', -1)]), kmi('pixelation_station.size', 'RIGHT_BRACKET', [('by', 1)]),
+KEYMAP = tuple([kmi('pixelation_station.stroke', 'LEFTMOUSE', [('pick', True)], alt=True), kmi('pixelation_station.stroke', 'LEFTMOUSE', [('more', True)], shift=True), kmi('pixelation_station.stroke', 'LEFTMOUSE'), kmi('pixelation_station.stroke', 'RIGHTMOUSE', [('second', True)]), kmi('pixelation_station.swap', 'X'), kmi('pixelation_station.size', 'LEFT_BRACKET', [('by', -1)]), kmi('pixelation_station.size', 'RIGHT_BRACKET', [('by', 1)]),
     kmi('pixelation_station.undo', 'Z', [('again', False)], ctrl=True), kmi('pixelation_station.undo', 'Z', [('again', True)], ctrl=True, shift=True), kmi('pixelation_station.undo', 'Y', [('again', True)], ctrl=True), kmi('pixelation_station.clip', 'C', [('do', 'COPY')], ctrl=True), kmi('pixelation_station.clip', 'X', [('do', 'CUT')], ctrl=True), kmi('pixelation_station.clip', 'D', [('do', 'NONE')], ctrl=True), kmi('pixelation_station.clip', 'DEL', [('do', 'CLEAR')])]
     + [kmi('pixelation_station.set_tool', k, [('tool', t)]) for t, k in KEYS.items()])
 def outline(pts, col, w=1.5):
@@ -1090,7 +1096,7 @@ def draw_3d():
             g = s.box_lines(); gpu.matrix.push(); gpu.matrix.multiply_matrix(s.ob.matrix_world); gpu.state.depth_test_set('LESS_EQUAL')
             for col, w in (((0, 0, 0, 1), 5), ((1, .8, .2, 1), 2.5)):
                 sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'); sh.uniform_float('viewportSize', gpu.state.viewport_get()[2:]); sh.uniform_float('lineWidth', w); sh.uniform_float('color', col)
-                if g: batch_for_shader(sh, 'LINES', {'pos': g}).draw(sh)
+                if len(g): batch_for_shader(sh, 'LINES', {'pos': g}).draw(sh)
             gpu.state.depth_test_set('NONE'); gpu.matrix.pop()
         if not P(c).grid: return
         g = s.grid_lines(); sh = gpu.shader.from_builtin('UNIFORM_COLOR')
@@ -1126,7 +1132,7 @@ def draw_2d():
     try:
         c = bpy.context; s = session.S; r = c.region
         if s is None or s.sel is None or c.space_data.image != s.img: return
-        x0, y0, x1, y1 = s.sel_box; q = [r.view2d.view_to_region(u / s.W, v / s.H, clip=False) for u, v in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]; outline(q, (0, 0, 0, 1), 3); outline(q, (1, .8, .2, 1), 1.5)
+        o, k = (np.array(r.view2d.view_to_region(v, v, clip=False), float) for v in (0, 1)); q = (o + s.sel_edges().reshape(-1, 2) / (s.W, s.H) * (k - o)).astype(np.float32); lines(q, (0, 0, 0, 1), 3); lines(q, (1, .8, .2, 1), 1.5)
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
 
 # ---------------------------------------------------------------- interface
