@@ -363,7 +363,7 @@ class Session:
                 if n not in s.root: s.root[n] = (L[0],); s.anew += [n] if n not in s.anew else []                 # written before 0.7.2: the original belonged to no layer
             if 's|seg' in z and z['s|seg'].shape == (s.H, s.W): s.seg = z['s|seg']; s.src = z['s|src'] + np.arange(s.H * s.W, dtype=np.int32)
             if twin: s.anew = list(s.mbase)                                                     # Blender copies the last saved pixels, not the current ones
-        except Exception as x: print('Pixel Painter: could not read the layered maps:', x); s.mbase, s.mdata, s.anew = {}, {}, []; return
+        except Exception as x: print('Pixelation Station: could not read the layered maps:', x); s.mbase, s.mdata, s.anew = {}, {}, []; return
         for n in s.mbase:
             s.maps[n] = s.mbase[n].copy()
             if n not in s.anew: s.compose(n)

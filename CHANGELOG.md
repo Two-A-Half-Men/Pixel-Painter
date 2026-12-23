@@ -1,10 +1,14 @@
 # Changelog
 
-All notable changes to Pixel Painter are listed here, newest first. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+All notable changes to Pixelation Station are listed here, newest first. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-When you release an update: raise `version` in `pixel_painter/blender_manifest.toml`, add a section here, and put the new zip in `dist/`.
+When you release an update: raise `version` in `blender_manifest.toml`, add a section here, and put the new zip in `dist/`.
 
 ## [Unreleased]
+
+## [0.12.0] - 2026-12-22
+### Changed
+- New name: Pixel Painter is now Pixelation Station. It installs over Pixel Painter and keeps layers, stamps and settings. The internal ID is still `pixel_painter`, so older .blend files keep working
 ### Added
 - README: a guide with examples of where to use each feature
 

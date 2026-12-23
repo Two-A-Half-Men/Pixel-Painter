@@ -61,7 +61,7 @@ def load(force=False):
         for n in sorted(os.listdir(f), key=str.lower):
             if n.lower().endswith('.png'):
                 try: LIB[n[:-4]] = read_png(os.path.join(f, n))
-                except Exception: print('Pixel Painter: skipped stamp', n, '-', traceback.format_exc().strip().splitlines()[-1])
+                except Exception: print('Pixelation Station: skipped stamp', n, '-', traceback.format_exc().strip().splitlines()[-1])
     return LIB
 def clean(name):
     """a name that works as a file name on every system"""
@@ -130,7 +130,7 @@ def open_window(img):
             with bpy.context.temp_override(window=w, area=a, region=r):
                 if tries[0] == 1: bpy.ops.pixel_painter.start()
                 bpy.ops.image.view_all(fit_view=True); side = (ui.width if ui else 0) + 60; bpy.ops.image.view_zoom_ratio(ratio=max(1, min(60, int(min((r.width - 2 * side) / im.size[0], (r.height - 60) / im.size[1])))))
-            try: ui.active_panel_category = 'Pixel Painter'
+            try: ui.active_panel_category = 'Pixelation Station'
             except AttributeError: pass                                                          # the sidebar is not open yet; the next try gets it
             a.tag_redraw()
         except Exception: pp().ERR.append(traceback.format_exc()); del pp().ERR[:-5]

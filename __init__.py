@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Pixel Painter - paint pixel art textures directly on low-poly models."""
+"""Pixelation Station - paint pixel art textures directly on low-poly models."""
 import bpy, blf, json, math, os, re, time, traceback, numpy as np, gpu
 from bpy.props import *
 from bpy.app.handlers import persistent
@@ -408,7 +408,7 @@ def push(c):
     mark(c)
     if PUSH[0] > .2 and bpy.data.is_dirty: return                                             # huge scene: do not slow down painting; Ctrl+Z in this tool still works
     t = time.perf_counter()
-    try: bpy.ops.ed.undo_push(message='Pixel Painter stroke'); session.LOG[-1]['pushed'] = True
+    try: bpy.ops.ed.undo_push(message='Pixelation Station stroke'); session.LOG[-1]['pushed'] = True
     except RuntimeError: pass
     PUSH[0] = time.perf_counter() - t
 def step(c, again=False):
@@ -441,7 +441,7 @@ class Base:
         return s
 class PP_OT_tool(Base, bpy.types.Operator):
     """Switch tool"""
-    bl_idname = 'pixel_painter.set_tool'; bl_label = 'Pixel Painter Tool'; tool: StringProperty()
+    bl_idname = 'pixel_painter.set_tool'; bl_label = 'Pixelation Station Tool'; tool: StringProperty()
     def execute(self, c): P(c).tool = self.tool; redraw(); return {'FINISHED'}
 class PP_OT_undo(Base, bpy.types.Operator):
     """Undo or redo the last stroke"""
@@ -908,7 +908,7 @@ class PP_OT_see(Base, bpy.types.Operator):
             h.studiolight_rotate_z = 0; h.studiolight_intensity = .4; h.render_pass = 'DIFFUSE_LIGHT'
         redraw(); return {'FINISHED'}
 class PP_OT_start(bpy.types.Operator):
-    """Turn on the Pixel Painter tool"""
+    """Turn on the Pixelation Station tool"""
     bl_idname = 'pixel_painter.start'; bl_label = 'Start Painting'
     def execute(self, c):
         two = c.area.type == 'IMAGE_EDITOR'
@@ -1025,13 +1025,13 @@ def cursor(c, tool, xy):
             pts = [(k[0] + r.x, k[1] + r.y) for k in pts]; gpu.state.blend_set('ALPHA'); outline(pts, (0, 0, 0, .8), 3.5); outline(pts, (1, 1, 1, 1), 1.5); gpu.state.blend_set('NONE')
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
 class PP_T_3d(bpy.types.WorkSpaceTool):
-    bl_space_type = 'VIEW_3D'; bl_context_mode = 'OBJECT'; bl_idname = TOOL_3D; bl_label = 'Pixel Painter'; bl_description = 'Paint pixel art on the model.\nLeft: main color, right: second color, Alt: pick'; bl_icon = 'ops.gpencil.draw'; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
+    bl_space_type = 'VIEW_3D'; bl_context_mode = 'OBJECT'; bl_idname = TOOL_3D; bl_label = 'Pixelation Station'; bl_description = 'Paint pixel art on the model.\nLeft: main color, right: second color, Alt: pick'; bl_icon = 'ops.gpencil.draw'; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
     @staticmethod
     def draw_cursor(c, tool, xy): cursor(c, tool, xy)
     @staticmethod
     def draw_settings(c, l, tool): header(c, l)
 class PP_T_2d(bpy.types.WorkSpaceTool):
-    bl_space_type = 'IMAGE_EDITOR'; bl_context_mode = 'PAINT'; bl_idname = TOOL_2D; bl_label = 'Pixel Painter'; bl_description = PP_T_3d.bl_description; bl_icon = PP_T_3d.bl_icon; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
+    bl_space_type = 'IMAGE_EDITOR'; bl_context_mode = 'PAINT'; bl_idname = TOOL_2D; bl_label = 'Pixelation Station'; bl_description = PP_T_3d.bl_description; bl_icon = PP_T_3d.bl_icon; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
     @staticmethod
     def draw_cursor(c, tool, xy): cursor(c, tool, xy)
     @staticmethod
@@ -1074,7 +1074,7 @@ def label(c, x, y):
     if c.area.type == 'VIEW_3D' and clay(c.space_data.shading): w.append('showing normals only')
     if p.lock_alpha: w.append('transparency locked')
     f = 0; k = c.preferences.system.ui_scale; blf.size(f, 13 * k); blf.enable(f, blf.SHADOW); blf.shadow(f, 5, 0, 0, 0, 1)
-    blf.color(f, 1, 1, 1, .9); blf.position(f, x, y, 0); blf.draw(f, 'Pixel Painter: ' + t)
+    blf.color(f, 1, 1, 1, .9); blf.position(f, x, y, 0); blf.draw(f, 'Pixelation Station: ' + t)
     if w: blf.color(f, 1, .8, .2, 1); blf.position(f, x, y + 18 * k, 0); blf.draw(f, '; '.join(w).capitalize())
     blf.disable(f, blf.SHADOW)
 def draw_label():
@@ -1098,7 +1098,7 @@ def header(c, l):
 class PP_UL_layers(bpy.types.UIList):
     def draw_item(self, c, l, data, it, ic, ad, an): r = l.row(align=True); r.prop(it, 'visible', text='', emboss=False, icon='HIDE_OFF' if it.visible else 'HIDE_ON'); r.prop(it, 'name', text='', emboss=False); r.prop(it, 'locked', text='', emboss=False, icon='LOCKED' if it.locked else 'UNLOCKED')
     def filter_items(self, c, data, prop): n = len(getattr(data, prop)); return [], [n - 1 - i for i in range(n)]
-class Panel: bl_region_type = 'UI'; bl_category = 'Pixel Painter'
+class Panel: bl_region_type = 'UI'; bl_category = 'Pixelation Station'
 def normal_stamp(p): return p.tool == 'STAMP' and p.use_bump
 def flat_now(c): return c.area is not None and c.area.type == 'VIEW_3D' and c.space_data.shading.type in {'SOLID', 'WIREFRAME'}
 def ui_symmetry(l, p, c):
@@ -1170,7 +1170,7 @@ def ui_layers(self, c):
     if 0 <= q.active < len(q.layers): it = q.layers[q.active]; r = l.row(align=True); r.prop(it, 'mode', text=''); r.prop(it, 'opacity', text='')
 UI = []
 for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
-    for n, lab, fn in (('main', ('Pixel Painter  ' + VERSION).strip(), ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
+    for n, lab, fn in (('main', ('Pixelation Station  ' + VERSION).strip(), ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
         UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn, **({'poll': classmethod(lambda cls, c: stamps.canvas_here(c) is None)} if n == 'uv' else {})}))
 
 # ---------------------------------------------------------------- keeping work safe
