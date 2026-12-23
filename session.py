@@ -16,7 +16,7 @@ COUNT = [0]
 
 def number():
     """number of the next history entry; always above what is written in the file, also when the add-on is switched on later"""
-    COUNT[0] = max([COUNT[0]] + [k.pixel_painter.step for k in bpy.data.scenes]); return COUNT[0] + 1
+    COUNT[0] = max([COUNT[0]] + [k.pixelation_station.step for k in bpy.data.scenes]); return COUNT[0] + 1
 def note(s):
     """add the entry just put on this session's undo stack to the shared history"""
     if GROUP is None: commit([s.img_name])
@@ -87,7 +87,7 @@ def canvas_node(mat):
     if a and a.type == 'TEX_IMAGE' and a.image: return a
     return next((n for n in nt.nodes if n.type == 'TEX_IMAGE' and n.image), None)
 
-MARK = 'pixel_painter_alpha'
+MARK = 'pixelation_station_alpha'
 def see_through(canvas, on, natural):
     """let empty pixels show as see-through instead of black. The material goes back to how it was once nothing is empty.
     natural: the texture came with transparency of its own, which the material may leave out on purpose"""
@@ -126,7 +126,7 @@ def pack_image(im, a):
 def ident(i): return getattr(i, 'session_uid', None) or i.as_pointer()
 def link_maps(img, names):
     """real links to the other textures: they survive renaming, and come along when the model is appended to another file"""
-    r = img.pixel_painter.refs; L = [(n, i) for n in names if (i := bpy.data.images.get(n))]
+    r = img.pixelation_station.refs; L = [(n, i) for n in names if (i := bpy.data.images.get(n))]
     if [(k.name, k.img) for k in r] == L: return
     r.clear()
     for n, i in L: k = r.add(); k.name = n; k.img = i
@@ -157,7 +157,7 @@ class Session:
     def ob(s): return bpy.data.objects.get(s.ob_name)
     # ------------------------------------------------ layers
     def load_layers(s, img):
-        p = img.pixel_painter; cur = read(img); s.data = {}; ok = len(p.layers) > 0
+        p = img.pixelation_station; cur = read(img); s.data = {}; ok = len(p.layers) > 0
         for it in p.layers:
             im = it.ref or bpy.data.images.get(it.store); twin = next((q for q in POOL.values() if it.uid in q.data and q.img_name != img.name and (q.W, q.H) == (s.W, s.H)), None)
             if im and it.ref != im: it.ref = im
@@ -207,7 +207,7 @@ class Session:
             if i is None: continue
             a = read(i)
             if n not in s.ids and bpy.data.images.get(n): s.ids[n] = ident(bpy.data.images[n])
-            if n not in s.root: s.root[n] = (s.img.pixel_painter.layers[0].uid,)
+            if n not in s.root: s.root[n] = (s.img.pixelation_station.layers[0].uid,)
             if n not in s.mbase or s.mbase[n].shape != a.shape:
                 s.mbase[n] = a.copy(); s.maps[n] = a
                 for d in s.mdata.values(): d.pop(n, None)
@@ -225,7 +225,7 @@ class Session:
     def bumpy(s, n): return s.neutral.get(n) == s.FLAT or s.relief(n)
     def ground(s, n, k):
         """the original texture as far as the layers that own it are visible"""
-        L = [i.opacity for i in s.img.pixel_painter.layers if i.uid in s.root[n] and i.visible and i.opacity > 0]
+        L = [i.opacity for i in s.img.pixelation_station.layers if i.uid in s.root[n] and i.visible and i.opacity > 0]
         return s.mbase[n][k] if L and max(L) >= 1 else s.fade(n, 1 - float(np.prod([1 - o for o in L])) if L else 0.)[k]
     def fade(s, n, o):
         b = s.mbase[n].copy(); b[..., :3] = np.rint(b[..., :3] * np.float32(o) + np.array(s.neutral.get(n, s.FLAT if s.relief(n) else (0, 0, 0)), np.float32) * np.float32(1 - o)); return b
@@ -266,7 +266,7 @@ class Session:
     def slopes(s, n, k=np.s_[:, :]):
         """how steep the painted relief is to the right and upwards"""
         h = np.zeros(s.mbase[n].shape[:2], np.float32)
-        for i in s.img.pixel_painter.layers:
+        for i in s.img.pixelation_station.layers:
             d = s.mdata.get(i.uid, {}).get(n)
             if d is not None and d.ndim == 2 and i.visible and i.opacity > 0: h += d * np.float32(i.opacity / core.UNIT)
         h = h.ravel(); l, r, b, t = (a[k] for a in s.around(n)); return np.stack([h[r] - h[l], h[t] - h[b]], -1) / 2
@@ -279,7 +279,7 @@ class Session:
             if not np.array_equal(new, s.maps[n][k]): s.maps[n][k] = new; s.mapflush[n] = s.maps[n]
             return
         x0, y0, x1, y1 = q; k = np.s_[y0:y1, x0:x1]; o = s.mbase[n][k].astype(np.float32); any_ = np.zeros(o.shape[:2], bool); own = s.root[n]; base = o[..., :3].copy(); o[..., :3] = s.neutral.get(n, (0, 0, 0))
-        for i in s.img.pixel_painter.layers:
+        for i in s.img.pixelation_station.layers:
             d = s.mdata.get(i.uid, {}).get(n)
             if not i.visible or i.opacity <= 0: continue
             if i.uid in own:
@@ -306,7 +306,7 @@ class Session:
         s.mdata[a] = out; s.mdata.pop(b, None)
     def pack_maps(s):
         """the layered textures as bytes, stored with the image"""
-        z = {}; L = [i.uid for i in s.img.pixel_painter.layers]
+        z = {}; L = [i.uid for i in s.img.pixelation_station.layers]
         for n, a in s.mbase.items(): z['b|' + n] = a; z['c|' + n] = s.maps[n]                     # c: the finished picture, to recognize a copy
         for k, u in enumerate(L):
             for n, a in s.mdata.get(u, {}).items():
@@ -320,7 +320,7 @@ class Session:
     def resolve(s, z):
         """stored under old names? Find the textures that these are now: by link, else the one of this material that looks the same"""
         from . import maps
-        img = s.img; link = {r.name: r.img.name for r in img.pixel_painter.refs if r.img}; lay = maps.layout(img, canvas_node); B = [k[2:] for k in z if k[:2] == 'b|']; to = {}
+        img = s.img; link = {r.name: r.img.name for r in img.pixelation_station.refs if r.img}; lay = maps.layout(img, canvas_node); B = [k[2:] for k in z if k[:2] == 'b|']; to = {}
         for n in B:
             m = link.get(n, n)
             if m in bpy.data.images and (m in lay or not lay): to[n] = m
@@ -342,12 +342,12 @@ class Session:
         return {key(k): v for k, v in z.items()}
     def load_maps(s):
         """read them back. Layers are found by their place in the list"""
-        s.mbase, s.mdata, s.maps, s.dx, s.anew, s.root, s.neutral = {}, {}, {}, set(), [], {}, {}; b = s.img.get('pixel_painter_maps'); L = [i.uid for i in s.img.pixel_painter.layers]
+        s.mbase, s.mdata, s.maps, s.dx, s.anew, s.root, s.neutral = {}, {}, {}, set(), [], {}, {}; b = s.img.get('pixelation_station_maps'); L = [i.uid for i in s.img.pixelation_station.layers]
         twin = next((q for q in POOL.values() if q.img_name != s.img_name and q.mbase and set(q.data) == set(L)), None)
         if twin: b = twin.pack_maps()                                                           # a duplicate of a texture that is open right now
         if not b: return
         try:
-            z = unpack(b); L = [i.uid for i in s.img.pixel_painter.layers]
+            z = unpack(b); L = [i.uid for i in s.img.pixelation_station.layers]
             z = s.resolve({k: z[k] for k in z.files})
             for k in z:
                 if k[:2] == 'b|' and bpy.data.images.get(k[2:]): s.mbase[k[2:]] = z[k]
@@ -381,14 +381,14 @@ class Session:
     @staticmethod
     def shared(im, it):
         """a duplicated texture still uses the same stored layer"""
-        return sum(k.ref == im or k.store == im.name for i in bpy.data.images for k in i.pixel_painter.layers) > 1
+        return sum(k.ref == im or k.store == im.name for i in bpy.data.images for k in i.pixelation_station.layers) > 1
     KEEP = ('uid', 'name', 'store', 'visible', 'locked', 'opacity', 'mode')
     def remember(s):
-        L = s.img.pixel_painter.layers
-        if len(L) and all(i.uid in s.data for i in L): s.meta = [{k: getattr(i, k) for k in s.KEEP} for i in L]; s.meta_active = s.img.pixel_painter.active
+        L = s.img.pixelation_station.layers
+        if len(L) and all(i.uid in s.data for i in L): s.meta = [{k: getattr(i, k) for k in s.KEEP} for i in L]; s.meta_active = s.img.pixelation_station.active
     def restore(s, force=False):
         """put the layer list back if something outside the session removed or changed its entries"""
-        p = s.img.pixel_painter
+        p = s.img.pixelation_station
         if not force and len(p.layers) and {i.uid for i in p.layers} == {m['uid'] for m in s.meta}: return
         was = QUIET[0]; QUIET[0] = True
         try:
@@ -403,8 +403,8 @@ class Session:
     def log_layers(s, before):
         """make a change to the layer list one undo step"""
         s.undo_stack.append(('#lay', before, s.state(), None, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); note(s)
-    def stack(s): return [(s.data[i.uid], i.visible, i.opacity, i.mode) for i in s.img.pixel_painter.layers if i.uid in s.data]
-    def item(s): p = s.img.pixel_painter; return p.layers[min(max(p.active, 0), len(p.layers) - 1)]
+    def stack(s): return [(s.data[i.uid], i.visible, i.opacity, i.mode) for i in s.img.pixelation_station.layers if i.uid in s.data]
+    def item(s): p = s.img.pixelation_station; return p.layers[min(max(p.active, 0), len(p.layers) - 1)]
     @property
     def cur(s): return s.data[s.item().uid]
     def flat(s, r):
@@ -556,7 +556,7 @@ class Session:
         G = [g['owner'] for _, g in s.geos.values() if g['owner'] is not None]
         if not G or s.st is not None: return
         own = np.any([g >= 0 for g in G], 0); h = bool((s.out[..., 3][own] < 255).any())
-        if s.natural is None: d = s.data.get(s.img.pixel_painter.layers[0].uid) if len(s.img.pixel_painter.layers) else None; s.natural = bool(h and d is not None and (d[..., 3][own] < 255).any())
+        if s.natural is None: d = s.data.get(s.img.pixelation_station.layers[0].uid) if len(s.img.pixelation_station.layers) else None; s.natural = bool(h and d is not None and (d[..., 3][own] < 255).any())
         if h or s.holes is not False: see_through(s.img, h, s.natural)
         s.holes = h
     # ------------------------------------------------ strokes
@@ -657,7 +657,7 @@ class Session:
             s.map_update((0, 0, s.W, s.H))
             for k in t['maps']:
                 d = k['now'] != k['before']; d = np.argwhere(d if d.ndim == 2 else d.any(-1))
-                if len(d): (v0, u0), (v1, u1) = d.min(0), d.max(0) + 1; maps.append((k['name'], (int(u0), int(v0), int(u1), int(v1)), k['before'][v0:v1, u0:u1].copy(), k['now'][v0:v1, u0:u1].copy())); bpy.data.images[k['name']].pixel_painter.painted = True
+                if len(d): (v0, u0), (v1, u1) = d.min(0), d.max(0) + 1; maps.append((k['name'], (int(u0), int(v0), int(u1), int(v1)), k['before'][v0:v1, u0:u1].copy(), k['now'][v0:v1, u0:u1].copy())); bpy.data.images[k['name']].pixelation_station.painted = True
         s.st = None
         if t and t['r'] and (t['paint'] or maps):
             x0, y0, x1, y1 = t['r']; q = np.s_[y0:y1, x0:x1]; s.undo_stack.append((t['uid'], t['r'], t['before'][q].copy(), s.data[t['uid']][q].copy(), maps, number())); del s.undo_stack[:-HISTORY]; s.redo_stack.clear(); s.touch(t['r']); note(s)
@@ -669,7 +669,7 @@ class Session:
             e = a.pop()
             if e[0] == '#lay':
                 m, act, data, maps, *more = e[k - 1]; now = s.state(); e = (e[0], e[1], now, None, e[-1]) if k == 2 else (e[0], now, e[2], None, e[-1])      # opacity or names changed since: redo brings them back
-                for i in (s.img.pixel_painter.layers if s.img else ()):
+                for i in (s.img.pixelation_station.layers if s.img else ()):
                     if i.uid not in data: s.drop_store(i)                                       # no hidden leftovers in the file
                 s.meta = [dict(q) for q in m]; s.meta_active = act; s.data = dict(data); s.mdata = {u: dict(d) for u, d in maps.items()}; b.append(e)
                 r, o = more if more else ({}, {}); s.mbase = {**s.mbase, **o}; s.root = {n: r.get(n, (m[0]['uid'],)) for n in s.mbase}      # a map that came in later belonged to the bottom layer then
@@ -741,7 +741,7 @@ class Session:
         """write layers into the .blend and pack the painted image, so saving the file keeps everything"""
         im = s.img
         if im is None: return
-        s.flush(True); p = im.pixel_painter; many = len(p.layers) > 1
+        s.flush(True); p = im.pixelation_station; many = len(p.layers) > 1
         if many or any(i.opacity < 1 or not i.visible for i in p.layers):
             for it in p.layers:
                 st = it.ref or (bpy.data.images.get(it.store) if it.store else None)
@@ -751,7 +751,7 @@ class Session:
             for it in p.layers: s.drop_store(it); it.store = ''; it.ref = None
         p.check = checksum(s.out)
         s.names()
-        if s.mbase and (s.changed or s.mapdirty): im['pixel_painter_maps'] = s.pack_maps(); link_maps(im, s.mbase)
+        if s.mbase and (s.changed or s.mapdirty): im['pixelation_station_maps'] = s.pack_maps(); link_maps(im, s.mbase)
         for n in s.mapdirty:
             i = bpy.data.images.get(n)
             if i: pack_image(i, s.maps[n] if n in s.maps else read(i))

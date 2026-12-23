@@ -6,7 +6,7 @@ from bpy.app.handlers import persistent
 from bpy_extras import view3d_utils as v3
 from bpy_extras.io_utils import ImportHelper, ExportHelper
 from gpu_extras.batch import batch_for_shader
-from . import core, unwrap, seams, session, stamps, maps, symmetry
+from . import core, legacy, unwrap, seams, session, stamps, maps, symmetry
 from .session import Session, Hit, canvas_node
 
 def version():
@@ -17,7 +17,7 @@ def version():
 VERSION = version()
 for k in stamps.UI:
     if k.bl_label == 'Stamps': k.bl_label = ('Stamps  ' + VERSION).strip()
-TOOL_3D, TOOL_2D = 'pixel_painter.tool_3d', 'pixel_painter.tool_2d'
+TOOL_3D, TOOL_2D = 'pixelation_station.tool_3d', 'pixelation_station.tool_2d'
 TRUCK = '''0f2229 17343c 22505a 33717a 559097 8dbcb8  2c3038 4a5058 6f767d 969c9f b9bdbb d9dad3  10141b 1a212b 28323e 3a4855 52636f 7a8b93
 2a1512 4a2318 74361c a04f22 c87533 e09a52  2a2410 5a4a14 94781a c9a227 e8c94a f8e68a  2a0a10 4e0f16 7f1a1c b02a22 d9493a f58a6a'''
 GREYS = '000000 1c1c1c 383838 555555 717171 8d8d8d aaaaaa c6c6c6 e2e2e2 ffffff'
@@ -27,7 +27,7 @@ KEYS = dict(PENCIL='B', ERASER='E', LINE='L', RECT='U', ELLIPSE='O', FILL='G', S
 ERR = []                                                                                     # drawing errors, readable for debugging
 icons = None
 
-def P(c=None): return (c or bpy.context).scene.pixel_painter
+def P(c=None): return (c or bpy.context).scene.pixelation_station
 def rgb8(c): return [int(round(min(max(v, 0), 1) * 255)) for v in c[:3]]
 def redraw():
     for w in bpy.context.window_manager.windows:
@@ -80,25 +80,26 @@ def problem(img):
 
 def attach(img, ob, node=None, check=True):
     """the session of a texture, looking at one of the objects that use it"""
+    if legacy.group(img) is not None: legacy.move()                                                # appended from a file painted with Pixel Painter
     if node and node.interpolation != 'Closest' and not node.id_data.library: node.interpolation = 'Closest'
     session.settle(); s = session.POOL.get(img.name)
     if s is not None and s.img != img: s = None
     if s is None: s = renamed(img)
-    if s and ((s.W, s.H) != tuple(img.size) or s.st is None and not len(img.pixel_painter.layers) and not np.array_equal(session.read(img), s.out)): s = None       # another image took this name
+    if s and ((s.W, s.H) != tuple(img.size) or s.st is None and not len(img.pixelation_station.layers) and not np.array_equal(session.read(img), s.out)): s = None       # another image took this name
     if s is None:
         s = session.POOL[img.name] = Session(img, ob); return s
     if s.st is None:
         s.restore()
         if ob: s.use(ob, check)
         if check and s.dirty is None and s.W * s.H <= 1 << 20 and not np.array_equal(session.read(img), s.out):
-            it = s.new_item(img.pixel_painter, 'Edited outside'); s.data[it.uid] = session.read(img); img.pixel_painter.active = len(img.pixel_painter.layers) - 1; s.remember(); s.touch_all(); s.flush(True)
+            it = s.new_item(img.pixelation_station, 'Edited outside'); s.data[it.uid] = session.read(img); img.pixelation_station.active = len(img.pixelation_station.layers) - 1; s.remember(); s.touch_all(); s.flush(True)
     return s
 
 def renamed(img):
     """the session of a texture that got a new name"""
     session.settle(); s = session.POOL.get(img.name)
     if s: return s
-    u = {i.uid for i in img.pixel_painter.layers}
+    u = {i.uid for i in img.pixelation_station.layers}
     for n, s in list(session.POOL.items()):
         if u and u == set(s.data) and s.img is None:
             s.uid = session.ident(img); session.settle(); return session.POOL.get(img.name)
@@ -124,14 +125,14 @@ def refresh(self=None, c=None):
         adopt(s); s.absorb(); s.remember(); s.touch_all(); s.flush(True); redraw()
 
 # ---------------------------------------------------------------- data
-class PP_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
-class PP_Ref(bpy.types.PropertyGroup): img: PointerProperty(type=bpy.types.Image)                                             # (name is built in)
-class PP_Layer(bpy.types.PropertyGroup):
+class PXS_Color(bpy.types.PropertyGroup): color: FloatVectorProperty(subtype='COLOR_GAMMA', size=3, min=0, max=1)
+class PXS_Ref(bpy.types.PropertyGroup): img: PointerProperty(type=bpy.types.Image)                                             # (name is built in)
+class PXS_Layer(bpy.types.PropertyGroup):
     ref: PointerProperty(type=bpy.types.Image); uid: StringProperty(); store: StringProperty(); name: StringProperty(default='Layer'); locked: BoolProperty(description='Protect this layer from painting')
     visible: BoolProperty(default=True, update=refresh, description='Show this layer'); opacity: FloatProperty(default=1, min=0, max=1, subtype='FACTOR', update=refresh)
     mode: EnumProperty(items=[('NORMAL', 'Normal', ''), ('MULTIPLY', 'Multiply', 'Good for shadows'), ('SCREEN', 'Screen', 'Good for glow'), ('ADD', 'Add', ''), ('OVERLAY', 'Overlay', '')], update=refresh)
-class PP_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PP_Layer); refs: CollectionProperty(type=PP_Ref); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty(); painted: BoolProperty()
-class PP_Scene(bpy.types.PropertyGroup):
+class PXS_Image(bpy.types.PropertyGroup): layers: CollectionProperty(type=PXS_Layer); refs: CollectionProperty(type=PXS_Ref); active: IntProperty(); check: StringProperty(); export_path: StringProperty(subtype='FILE_PATH'); stamp_on: BoolProperty(); stamp_name: StringProperty(name='Name', maxlen=60, description='Name of the stamp'); stamp_old: StringProperty(); painted: BoolProperty()
+class PXS_Scene(bpy.types.PropertyGroup):
     tool: EnumProperty(items=TOOLS); last: StringProperty(default='PENCIL')
     main: FloatVectorProperty(name='Main', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.788, .635, .153), description='Left button color'); second: FloatVectorProperty(name='Second', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.1, .13, .17), description='Right button color')
     size: IntProperty(name='Size', default=1, min=1, max=64); shape: EnumProperty(items=[('SQUARE', 'Square', ''), ('ROUND', 'Round', '')]); opacity: FloatProperty(name='Opacity', default=1, min=.01, max=1, subtype='FACTOR')
@@ -147,7 +148,7 @@ class PP_Scene(bpy.types.PropertyGroup):
     mx: BoolProperty(name='X', description='Also paint on the other side, left to right along X', update=lambda s, c: redraw()); my: BoolProperty(name='Y', description='Also paint on the other side along Y', update=lambda s, c: redraw()); mz: BoolProperty(name='Z', description='Also paint on the other side along Z (top and bottom)', update=lambda s, c: redraw())
     sym_center: EnumProperty(name='Center', items=[('OBJECT', 'Object origin', 'The origin and directions of the object you paint on'), ('BOUNDS', 'Middle of object', 'The middle of its size. Use this when the origin is not in the middle'), ('CURSOR', '3D cursor', 'The place and rotation of the 3D cursor. One shared center for several objects'), ('WORLD', 'World center', 'One shared center for several objects')], description='Where the mirror stands', update=lambda s, c: redraw()); sym_show: BoolProperty(name='Show mirror', default=True, description='Draw the mirror in the 3D View', update=lambda s, c: redraw())
     fill: EnumProperty(name='Fill', items=[('AREA', 'Area', 'Connected pixels of the same color'), ('COLOR', 'Same color', 'Every pixel of this color in the whole texture'), ('ISLAND', 'Whole piece', 'The whole panel under the cursor')]); tol: IntProperty(name='Tolerance', default=0, min=0, max=255)
-    ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PP_Color); swatch: IntProperty(default=-1, options={'HIDDEN'})
+    ramp: IntProperty(name='Colors per row', default=6, min=2, max=32, description='How the palette is laid out here. It does not change what Shade does'); palette: CollectionProperty(type=PXS_Color); swatch: IntProperty(default=-1, options={'HIDDEN'})
     stamp_id: StringProperty(default='BIOHAZARD'); rot: IntProperty(name='Turns', default=0, min=0, max=3); flip: BoolProperty(name='Flip')
     step: IntProperty(options={'HIDDEN'}); grid: BoolProperty(name='Pixel grid', update=lambda s, c: redraw())
 
@@ -186,9 +187,9 @@ def sym_session(o):
 def sym_known(o):
     """the same without doing any work"""
     img = canvas_of(o)[1]; return session.POOL.get(img.name) if img else None
-class PP_OT_stroke(bpy.types.Operator):
+class PXS_OT_stroke(bpy.types.Operator):
     """Paint with the chosen tool"""
-    bl_idname = 'pixel_painter.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
+    bl_idname = 'pixelation_station.stroke'; bl_label = 'Pixel Paint'; bl_options = {'INTERNAL', 'BLOCKING'}
     second: BoolProperty(options={'SKIP_SAVE'}); pick: BoolProperty(options={'SKIP_SAVE'})
     @classmethod
     def poll(cls, c): return c.area and c.area.type in {'VIEW_3D', 'IMAGE_EDITOR'} and c.region and c.region.type == 'WINDOW'
@@ -439,30 +440,30 @@ class Base:
         s, m = ensure(c)
         if s is None: self.report({'WARNING'}, m)
         return s
-class PP_OT_tool(Base, bpy.types.Operator):
+class PXS_OT_tool(Base, bpy.types.Operator):
     """Switch tool"""
-    bl_idname = 'pixel_painter.set_tool'; bl_label = 'Pixelation Station Tool'; tool: StringProperty()
+    bl_idname = 'pixelation_station.set_tool'; bl_label = 'Pixelation Station Tool'; tool: StringProperty()
     def execute(self, c): P(c).tool = self.tool; redraw(); return {'FINISHED'}
-class PP_OT_undo(Base, bpy.types.Operator):
+class PXS_OT_undo(Base, bpy.types.Operator):
     """Undo or redo the last stroke"""
-    bl_idname = 'pixel_painter.undo'; bl_label = 'Undo Stroke'; again: BoolProperty()
+    bl_idname = 'pixelation_station.undo'; bl_label = 'Undo Stroke'; again: BoolProperty()
     def invoke(self, c, e):
         if step(c, self.again): mark(c); redraw(); return {'FINISHED'}
         return {'PASS_THROUGH'}                                                               # no strokes left: let Blender undo what came before
     def execute(self, c):
         if step(c, self.again): mark(c); redraw(); return {'FINISHED'}
         self.report({'INFO'}, 'Nothing to redo' if self.again else 'No more strokes to undo'); return {'CANCELLED'}
-class PP_OT_size(Base, bpy.types.Operator):
+class PXS_OT_size(Base, bpy.types.Operator):
     """Change brush size"""
-    bl_idname = 'pixel_painter.size'; bl_label = 'Brush Size'; by: IntProperty()
+    bl_idname = 'pixelation_station.size'; bl_label = 'Brush Size'; by: IntProperty()
     def execute(self, c): p = P(c); p.size += self.by; redraw(); return {'FINISHED'}
-class PP_OT_swap(Base, bpy.types.Operator):
+class PXS_OT_swap(Base, bpy.types.Operator):
     """Swap main and second color"""
-    bl_idname = 'pixel_painter.swap'; bl_label = 'Swap Colors'
+    bl_idname = 'pixelation_station.swap'; bl_label = 'Swap Colors'
     def execute(self, c): p = P(c); a, b = p.main[:], p.second[:]; p.main, p.second = b, a; redraw(); return {'FINISHED'}
-class PP_OT_swatch(Base, bpy.types.Operator):
+class PXS_OT_swatch(Base, bpy.types.Operator):
     """Click: main color. Shift+click: second color. Ctrl+click: remove from the palette"""
-    bl_idname = 'pixel_painter.swatch'; bl_label = 'Palette Color'; i: IntProperty()
+    bl_idname = 'pixelation_station.swatch'; bl_label = 'Palette Color'; i: IntProperty()
     def invoke(self, c, e):
         p = P(c)
         if not 0 <= self.i < len(p.palette): return {'CANCELLED'}
@@ -470,9 +471,9 @@ class PP_OT_swatch(Base, bpy.types.Operator):
         elif e.shift: p.second = p.palette[self.i].color
         else: p.main = p.palette[self.i].color; p.swatch = self.i
         redraw(); return {'FINISHED'}
-class PP_OT_palette(Base, bpy.types.Operator):
+class PXS_OT_palette(Base, bpy.types.Operator):
     """Change the palette"""
-    bl_idname = 'pixel_painter.palette'; bl_label = 'Palette'; do: StringProperty()
+    bl_idname = 'pixelation_station.palette'; bl_label = 'Palette'; do: StringProperty()
     @classmethod
     def description(cls, c, pr): return {'ADD': 'Add the main color', 'DEL': 'Remove the main color from the palette. What you painted with it stays. Ctrl+click on any color removes it too', 'IMAGE': 'Take the most used colors from this texture', 'TRUCK': 'Teal, off-white, dark steel, rust, hazard yellow and red ramps', 'GREYS': 'Ten greys', 'CLEAR': 'Empty the palette'}.get(pr.do, '')
     def execute(self, c):
@@ -491,9 +492,9 @@ class PP_OT_palette(Base, bpy.types.Operator):
             if s: set_palette(p, core.palette_from(s.out))
         else: set_palette(p, core.parse_palette(TRUCK if self.do == 'TRUCK' else GREYS))
         redraw(); return {'FINISHED'}
-class PP_OT_load(bpy.types.Operator, ImportHelper):
+class PXS_OT_load(bpy.types.Operator, ImportHelper):
     """Load a palette: .hex, .gpl, .pal or .txt, or a PNG"""
-    bl_idname = 'pixel_painter.load_palette'; bl_label = 'Load Palette'; filter_glob: StringProperty(default='*.hex;*.gpl;*.pal;*.txt;*.png', options={'HIDDEN'})
+    bl_idname = 'pixelation_station.load_palette'; bl_label = 'Load Palette'; filter_glob: StringProperty(default='*.hex;*.gpl;*.pal;*.txt;*.png', options={'HIDDEN'})
     def execute(self, c):
         try:
             if self.filepath.lower().endswith('.png'): im = bpy.data.images.load(self.filepath); a = core.palette_from(session.read(im), 256); bpy.data.images.remove(im)
@@ -502,17 +503,17 @@ class PP_OT_load(bpy.types.Operator, ImportHelper):
         except (OSError, RuntimeError) as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
         if not len(a): self.report({'WARNING'}, 'No colors found in that file'); return {'CANCELLED'}
         set_palette(P(c), a[:256]); return {'FINISHED'}
-class PP_OT_save_pal(bpy.types.Operator, ExportHelper):
+class PXS_OT_save_pal(bpy.types.Operator, ExportHelper):
     """Save the palette as .hex, which Aseprite and most pixel tools can open"""
-    bl_idname = 'pixel_painter.save_palette'; bl_label = 'Save Palette'; filename_ext = '.hex'
+    bl_idname = 'pixelation_station.save_palette'; bl_label = 'Save Palette'; filename_ext = '.hex'
     def execute(self, c):
         try:
             with open(self.filepath, 'w') as f: f.write('\n'.join('%02x%02x%02x' % tuple(q) for q in pal_array(P(c))) + '\n')
         except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
         return {'FINISHED'}
-class PP_OT_clip(Base, bpy.types.Operator):
+class PXS_OT_clip(Base, bpy.types.Operator):
     """Copy, clear or deselect the selected pixels"""
-    bl_idname = 'pixel_painter.clip'; bl_label = 'Selection'; do: StringProperty()
+    bl_idname = 'pixelation_station.clip'; bl_label = 'Selection'; do: StringProperty()
     def execute(self, c):
         s = session.S
         if s is None or s.sel is None: self.report({'INFO'}, 'Drag a box with the Select tool first'); return {'CANCELLED'}
@@ -525,15 +526,15 @@ class PP_OT_clip(Base, bpy.types.Operator):
         if self.do in {'COPY', 'CUT'}: P(c).tool = 'STAMP'; s.sel = None
         if self.do == 'NONE': s.sel = None
         redraw(); return {'FINISHED'}
-class PP_OT_layer(Base, bpy.types.Operator):
+class PXS_OT_layer(Base, bpy.types.Operator):
     """Change the layers"""
-    bl_idname = 'pixel_painter.layer'; bl_label = 'Layer'; do: StringProperty()
+    bl_idname = 'pixelation_station.layer'; bl_label = 'Layer'; do: StringProperty()
     @classmethod
     def description(cls, c, pr): return {'ADD': 'New empty layer above', 'DEL': 'Delete this layer', 'UP': 'Move up', 'DOWN': 'Move down', 'COPY': 'Duplicate this layer', 'MERGE': 'Merge into the layer below'}.get(pr.do, '')
     def execute(self, c):
         s = self.need(c)
         if s is None: return {'CANCELLED'}
-        q = s.img.pixel_painter; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; adopt(s); s.absorb(); before = s.state(); session.QUIET[0] = True
+        q = s.img.pixelation_station; L = q.layers; i = min(max(q.active, 0), len(L) - 1); d = self.do; adopt(s); s.absorb(); before = s.state(); session.QUIET[0] = True
         try: r = self.change(s, q, L, i, d)
         finally: session.QUIET[0] = False
         if r is None: return {'CANCELLED'}
@@ -555,9 +556,9 @@ class PP_OT_layer(Base, bpy.types.Operator):
             s.data.pop(b.uid); s.mdata.pop(b.uid, None); s.drop_store(b); L.remove(i); q.active = i - 1
         else: return
         return True
-class PP_OT_setup(bpy.types.Operator):
+class PXS_OT_setup(bpy.types.Operator):
     """Make pixel-aligned UVs, a new texture and a sharp-pixel material for this object"""
-    bl_idname = 'pixel_painter.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
+    bl_idname = 'pixelation_station.setup'; bl_label = 'Quick Setup'; bl_options = {'REGISTER', 'UNDO'}
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     follow: BoolProperty(name='Follow the faces', default=False, description='Pixels run along the rows of four-sided faces. Best for rings, tubes, balls and other shapes made of neat rows')
     density: FloatProperty(name='Pixels per meter', default=12, min=.5, max=1024); uvs: BoolProperty(name='Make new pixel-aligned UVs', default=True); angle: FloatProperty(name='Flat area angle', default=2, min=0, max=60, description='Faces within this many degrees share one piece'); size: EnumProperty(name='Texture size', items=[(str(k), str(k) + ' px', '') for k in (32, 64, 128, 256, 512, 1024)], default='128'); color: FloatVectorProperty(name='Base color', subtype='COLOR_GAMMA', size=3, min=0, max=1, default=(.6, .61, .62))
@@ -632,8 +633,8 @@ def fresh(c):
     redraw(); return s
 def wish(ob, img, new=None):
     """the unwrap settings that made this texture: [pixels per meter, angle, fit, pieces], or None"""
-    if new is not None: img['pixel_painter_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
-    try: k = json.loads(img.get('pixel_painter_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6) else None
+    if new is not None: img['pixelation_station_unwrap'] = json.dumps([ob.name, *[round(v, 4) if isinstance(v, float) else v for v in new]]); return
+    try: k = json.loads(img.get('pixelation_station_unwrap', '')); return k[1:] if k[0] == ob.name and len(k) in (5, 6) else None
     except (ValueError, TypeError): return None
 class UVOp:
     bl_options = {'REGISTER', 'UNDO'}
@@ -645,9 +646,9 @@ class UVOp:
         try: return self.run(c, ed)
         finally:
             if ed: bpy.ops.object.mode_set(mode='EDIT')
-class PP_OT_snap(UVOp, bpy.types.Operator):
+class PXS_OT_snap(UVOp, bpy.types.Operator):
     """Line the UVs up with the texture's pixels, so painted pixels match the edges of the model. In Edit Mode only the selected faces move"""
-    bl_idname = 'pixel_painter.snap_uvs'; bl_label = 'Snap UVs to Grid'
+    bl_idname = 'pixelation_station.snap_uvs'; bl_label = 'Snap UVs to Grid'
     how: EnumProperty(name='Snap', items=[('CORNER', 'Every corner', 'Each UV corner goes to the nearest pixel corner. Best for panels and boxes'), ('PIECE', 'Whole pieces', 'Each piece moves and fits as one block and keeps its shape. Best for round or bent parts')])
     def run(self, c, ed):
         todo = [o for o in {c.active_object, *c.selected_objects} if o.type == 'MESH' and o.data.uv_layers.active]; seen = set(); L = []
@@ -666,9 +667,9 @@ class PP_OT_snap(UVOp, bpy.types.Operator):
         s = fresh(c)
         if s: log_geo(c, s, was, geo_state([k[0] for k in L], img))
         self.report({'INFO'}, 'UV corners on the grid: %d%% before, %d%% now' % (a / tot * 100, b / tot * 100) + ('. %d stayed because their faces are too thin' % stay if stay else '')); return {'FINISHED'}
-class PP_OT_unwrap(UVOp, bpy.types.Operator):
+class PXS_OT_unwrap(UVOp, bpy.types.Operator):
     """Unwrap this object onto the pixel grid. Your painting can move along to the new UVs"""
-    bl_idname = 'pixel_painter.unwrap'; bl_label = 'Pixel Unwrap'
+    bl_idname = 'pixelation_station.unwrap'; bl_label = 'Pixel Unwrap'
     how: EnumProperty(name='Pieces', items=[('FLAT', 'Flat areas', 'Every flat area becomes a straight piece. Marked seams also split pieces'), ('SEAMS', 'My seams', 'Cut only along the seams you marked. Good for round parts'), ('GRID', 'Follow the faces', 'Pixels run along the rows of four-sided faces, straight around rings, tubes and balls. Marked seams are not used')])
     fit: EnumProperty(name='Pixel size', default='WHOLE', items=[('WHOLE', 'Fit whole pixels', 'Stretch every piece a little so its edges end on whole pixels. Clean edges, but the pixel size varies, most on small pieces'), ('EXACT', 'Exact size', 'Every pixel has exactly the size you typed. The edges of a piece can cut through a pixel')])
     middle: EnumProperty(name='Middle', items=[('LINE', 'Between two pixels', 'The middle of the model runs exactly between two pixels, and both sides get the same grid, mirrored. Best for symmetric painting'), ('PIXEL', 'Through a pixel', 'One column of pixels sits exactly on the middle of the model, for a one pixel wide line down the center'), ('NONE', 'Off', 'Pieces line up by their outer edge only')])
@@ -679,7 +680,7 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         ob, n, img = active_canvas(c)
         if img is None or not ob.data.uv_layers.active:
             if c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
-            return bpy.ops.pixel_painter.setup('INVOKE_DEFAULT')
+            return bpy.ops.pixelation_station.setup('INVOKE_DEFAULT')
         k = unwrap.density_of(ob, *img.size); self.now = k; w = wish(ob, img); self.density = w[0] if w else round(k, 1) if k > .5 else 12
         if w: self.fit = w[2]; self.angle = w[1]
         if w and len(w) > 4: self.middle = w[4]
@@ -717,13 +718,13 @@ class PP_OT_unwrap(UVOp, bpy.types.Operator):
         if self.corners and whole and not (mir and half): unwrap.snap(me, W, H)
         msg = '%.1f pixels per meter, %d pieces on a %d x %d texture' % (unwrap.density_of(ob, W, H), n, W, H) + ('. No middle found: the two sides of this model differ' if mid and not mir else ''); new = img
         if keep:
-            layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
+            layers = [({k: getattr(i, k) for k in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); msg += more
         wish(ob, new, [self.density, self.angle, self.fit, self.how, self.middle]); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved |= keep
         self.report({'INFO'}, msg); return {'FINISHED'}
-class PP_OT_seams(UVOp, bpy.types.Operator):
+class PXS_OT_seams(UVOp, bpy.types.Operator):
     """Mark good seams for round and odd shapes: few cuts, kept away from the front, the same on both sides. In Edit Mode only the selected faces are used"""
-    bl_idname = 'pixel_painter.auto_seams'; bl_label = 'Auto Seams'
+    bl_idname = 'pixelation_station.auto_seams'; bl_label = 'Auto Seams'
     goal: EnumProperty(name='Aim for', default='BALANCED', items=[('EVEN', 'Even pixels', 'More cuts, pixels stay closest to the same size'), ('BALANCED', 'Balanced', 'Few cuts and little stretching. Good for most models'), ('LONG', 'Long lines', 'As few cuts as possible. Pixels stretch and shrink more')])
     front: BoolProperty(name='Keep the front clean', default=True, description='Put cuts on the sides and back where possible. The front is the side you see with numpad 1')
     corners: BoolProperty(name='Cut sharp corners', default=False, description='Always cut where faces meet at 80 degrees or more, like the corners of a box')
@@ -745,12 +746,12 @@ class PP_OT_seams(UVOp, bpy.types.Operator):
         try: P, cut = seams.auto(ob, {'EVEN': 1.07, 'BALANCED': 1.15, 'LONG': 1.5}[self.goal], only, self.keep, self.front, math.radians(80) if self.corners else math.pi)
         finally: c.window.cursor_set('DEFAULT') if c.window else None
         neat = not ed and unwrap.regular(me)
-        try: c.window_manager.operator_properties_last('pixel_painter.unwrap').how = 'GRID' if neat else 'SEAMS'       # what the next Pixel Unwrap starts with
+        try: c.window_manager.operator_properties_last('pixelation_station.unwrap').how = 'GRID' if neat else 'SEAMS'       # what the next Pixel Unwrap starts with
         except Exception: pass
         redraw(); self.report({'INFO'}, '%d pieces. Next: Pixel Unwrap with Pieces set to %s' % (len(P), 'Follow the faces. This model has neat rows, so that looks smoother than seams' if neat else 'My seams')); return {'FINISHED'}
-class PP_OT_flow(UVOp, bpy.types.Operator):
+class PXS_OT_flow(UVOp, bpy.types.Operator):
     """Make pixels run straight across dents and folds. Bent areas become one connected piece on the texture, flat pieces stay as they are. In Edit Mode only the selected faces are used"""
-    bl_idname = 'pixel_painter.line_up'; bl_label = 'Line Up Pixels'
+    bl_idname = 'pixelation_station.line_up'; bl_label = 'Line Up Pixels'
     angle: FloatProperty(name='Connect folds up to', default=60, min=5, max=89, description='Faces that meet at a sharper angle than this stay separate, like the corners of a box. Raise it to run pixels around sharper folds')
     def invoke(self, c, e): return c.window_manager.invoke_props_dialog(self, width=340)
     def draw(self, c):
@@ -766,12 +767,12 @@ class PP_OT_flow(UVOp, bpy.types.Operator):
         if s is None: self.report({'ERROR'}, m); return {'CANCELLED'}
         s.flush(True); was = geo_state([ob], img); old = was['uv'][ob.name]; w, h = img.size; q = wish(ob, img); k = q[0] if q else unwrap.density_of(ob, w, h); r = unwrap.flow(ob, k, self.angle, (w, h), only=only)
         if r is None: unwrap.set_uv(me, old); self.report({'INFO'}, 'These faces already line up' + ('' if ed else '. For sharper folds, raise the angle')); return {'CANCELLED'}
-        W, H, n, cnt = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixel_painter.layers]; active = img.pixel_painter.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); wish(ob, new, [k, q[1] if q else 15., 'WHOLE', 'FLOW']); s = fresh(c)
+        W, H, n, cnt = r; layers = [({q: getattr(i, q) for q in ('name', 'visible', 'opacity', 'mode', 'locked')}, s.data[i.uid]) for i in img.pixelation_station.layers]; active = img.pixelation_station.active; close(); new, more = carry(ob, img, old, W, H, layers, active, s); show_image(img, new); wish(ob, new, [k, q[1] if q else 15., 'WHOLE', 'FLOW']); s = fresh(c)
         if s: log_geo(c, s, was, geo_state([ob], new)); s.unsaved = True
         self.report({'INFO'}, '%d faces lined up on a %d x %d texture%s' % (cnt, W, H, more)); return {'FINISHED'}
 def carry(ob, canvas, old, W, H, layers, active, s):
     """copies of the object's materials and textures, rearranged to fit its new UVs"""
-    uids = [i.uid for i in canvas.pixel_painter.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
+    uids = [i.uid for i in canvas.pixelation_station.layers]; mv = unwrap.Mover(ob.data, old); w, h = canvas.size; use = {}; mats = {}; bad = 0; slots = [k.material for k in ob.material_slots]
     for i, m in enumerate(slots):
         for n in (m.node_tree.nodes if m and m.node_tree else ()):
             if n.type == 'TEX_IMAGE' and n.image: use.setdefault(n.image, set()).add(i)
@@ -796,10 +797,10 @@ def carry(ob, canvas, old, W, H, layers, active, s):
         if im.source == 'TILED' or im.is_float or not im.size[0]: bad += 1; continue
         w2, h2 = max(1, round(W * im.size[0] / w)), max(1, round(H * im.size[1] / h))
         if max(w2, h2) > 8192: bad += 1; continue
-        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixel_painter.painted = im.pixel_painter.painted; new[im] = k
+        a = session.read(im); fill = (128, 128, 255, 255) if im in bumps else [int(v) for v in np.median(a.reshape(-1, 4), 0)]; k = bpy.data.images.new(fresh_name(im.name, bpy.data.images), w2, h2, alpha=True); k.colorspace_settings.name = im.colorspace_settings.name; k.alpha_mode = im.alpha_mode; session.write(k, mv.move(a, w2, h2, ids, fill, im in bumps)); k.pack(); k.pixelation_station.painted = im.pixelation_station.painted; new[im] = k
     k = new[canvas]; ids = use[canvas]; session.POOL.pop(k.name, None)
     if len(layers) > 1 or s.mbase or any(not q['visible'] or q['opacity'] < 1 for q, _ in layers):
-        p = k.pixel_painter
+        p = k.pixelation_station
         for q, d in layers:
             it = session.Session.new_item(p, q['name']); st = bpy.data.images.new('.pp_' + it.uid, W, H, alpha=True); st.use_fake_user = True; it.store = st.name; it.ref = st; session.write(st, mv.move(d, W, H, ids, (0, 0, 0, 0) if len(p.layers) > 1 else [int(v) for v in np.median(d.reshape(-1, 4), 0)])); st.pack(); session.QUIET[0] = True; it.opacity, it.visible, it.locked, it.mode = q['opacity'], q['visible'], q['locked'], q['mode']; session.QUIET[0] = False
         p.active = active; p.check = session.checksum(session.read(k)); z = {}
@@ -816,7 +817,7 @@ def carry(ob, canvas, old, W, H, layers, active, s):
                 if d is not None and d.ndim == 2:
                     if d.any(): u = (d.astype(np.int32) + 32768).astype(np.uint16); v = mv.move(np.dstack([u >> 8, u & 255, u * 0, u * 0]).astype(np.uint8), w2, h2, use[im], (128, 0, 0, 0)).astype(np.int32); z['l|%d|%s' % (j, m2.name)] = (v[..., 0] * 256 + v[..., 1] - 32768).astype(np.int16)
                 elif d is not None and d[..., 3:].any(): v, c = [mv.move(np.dstack([x, np.full(x.shape[:2], 255, np.uint8)]), w2, h2, use[im], (0, 0, 0, 0))[..., :3] for x in (d[..., :3], d[..., 3:])]; z['l|%d|%s' % (j, m2.name)] = np.dstack([v, c])
-        if z: k['pixel_painter_maps'] = session.pack(z); session.link_maps(k, [q[2:] for q in z if q[:2] == 'b|'])
+        if z: k['pixelation_station_maps'] = session.pack(z); session.link_maps(k, [q[2:] for q in z if q[:2] == 'b|'])
     for i, m in enumerate(slots):
         if not m or not m.node_tree or not any(n.type == 'TEX_IMAGE' and n.image in new for n in m.node_tree.nodes): continue
         if m not in mats:
@@ -826,10 +827,10 @@ def carry(ob, canvas, old, W, H, layers, active, s):
         ob.material_slots[i].material = mats[m]
     return k, '. %d textures moved along' % len(new) + ('. %d could not be moved' % bad if bad else '')
 
-class PP_OT_save(bpy.types.Operator, ExportHelper):
+class PXS_OT_save(bpy.types.Operator, ExportHelper):
     """Write the finished texture to a PNG. Shift+click to choose a different file"""
-    bl_idname = 'pixel_painter.save_png'; bl_label = 'Save PNG'; filename_ext = '.png'; filter_glob: StringProperty(default='*.png', options={'HIDDEN'}); others: BoolProperty(name='Also save the painted maps', default=True, description='Roughness, metallic, emission and normal textures that you painted, into the same folder')
-    def painted(self, s): return [i for i in maps.used_by(s.ob, s.img, canvas_node) if i.pixel_painter.painted] if s and s.img and s.ob else []
+    bl_idname = 'pixelation_station.save_png'; bl_label = 'Save PNG'; filename_ext = '.png'; filter_glob: StringProperty(default='*.png', options={'HIDDEN'}); others: BoolProperty(name='Also save the painted maps', default=True, description='Roughness, metallic, emission and normal textures that you painted, into the same folder')
+    def painted(self, s): return [i for i in maps.used_by(s.ob, s.img, canvas_node) if i.pixelation_station.painted] if s and s.img and s.ob else []
     def draw(self, c):
         L = self.painted(session.S)
         if L:
@@ -840,7 +841,7 @@ class PP_OT_save(bpy.types.Operator, ExportHelper):
     def invoke(self, c, e):
         s, m = ensure(c)
         if s is None: self.report({'WARNING'}, m); return {'CANCELLED'}
-        k = s.img.pixel_painter.export_path
+        k = s.img.pixelation_station.export_path
         if k and not e.shift: self.filepath = bpy.path.abspath(k); return self.execute(c)
         self.filepath = bpy.path.clean_name(os.path.splitext(s.img.name)[0]) + '.png'; return ExportHelper.invoke(self, c, e)
     def execute(self, c):
@@ -849,7 +850,7 @@ class PP_OT_save(bpy.types.Operator, ExportHelper):
         s.flush(True)
         try: write_png(self.filepath, s.out)
         except OSError as x: self.report({'ERROR'}, str(x)); return {'CANCELLED'}
-        s.img.pixel_painter.export_path = self.filepath; s.unsaved = False; done = [os.path.basename(self.filepath)]
+        s.img.pixelation_station.export_path = self.filepath; s.unsaved = False; done = [os.path.basename(self.filepath)]
         for i in self.painted(s) if self.others else ():
             f = os.path.join(os.path.dirname(self.filepath), self.file(i))
             if os.path.normcase(f) == os.path.normcase(self.filepath): continue
@@ -863,9 +864,9 @@ def write_png(path, a, srgb=True):
     try: os.replace(tmp, path)
     except OSError:
         os.remove(tmp); raise
-class PP_OT_flat(Base, bpy.types.Operator):
+class PXS_OT_flat(Base, bpy.types.Operator):
     """Show the texture without lighting, so colors look exactly as painted. Click again to go back"""
-    bl_idname = 'pixel_painter.flat_view'; bl_label = 'Flat View'
+    bl_idname = 'pixelation_station.flat_view'; bl_label = 'Flat View'
     def execute(self, c):
         for a in c.screen.areas:
             if a.type == 'VIEW_3D':
@@ -884,13 +885,13 @@ def unclay(h, key):
     if was:
         for k, v in was['light'].items(): setattr(h, k, v)
         h.type = was['type']
-class PP_OT_stamp_normals(Base, bpy.types.Operator):
+class PXS_OT_stamp_normals(Base, bpy.types.Operator):
     """Switch to the Stamp tool and let it raise or press in the normal map in the shape of your stamp"""
-    bl_idname = 'pixel_painter.stamp_normals'; bl_label = 'Use a Stamp'
+    bl_idname = 'pixelation_station.stamp_normals'; bl_label = 'Use a Stamp'
     def execute(self, c): p = P(c); p.tool = 'STAMP'; p.use_bump = True; p.stamp_color = False; redraw(); return {'FINISHED'}
-class PP_OT_see(Base, bpy.types.Operator):
+class PXS_OT_see(Base, bpy.types.Operator):
     """Show the model in plain grey, so you see exactly what the normal map does. Click again to go back"""
-    bl_idname = 'pixel_painter.see_normals'; bl_label = 'Show Normals'
+    bl_idname = 'pixelation_station.see_normals'; bl_label = 'Show Normals'
     def execute(self, c):
         L = [a for a in c.screen.areas if a.type == 'VIEW_3D']; me = c.area if c.area in L else L[0] if L else None
         if me is None: return {'CANCELLED'}
@@ -907,9 +908,9 @@ class PP_OT_see(Base, bpy.types.Operator):
             except TypeError: pass                                                              # light files were removed from this Blender
             h.studiolight_rotate_z = 0; h.studiolight_intensity = .4; h.render_pass = 'DIFFUSE_LIGHT'
         redraw(); return {'FINISHED'}
-class PP_OT_start(bpy.types.Operator):
+class PXS_OT_start(bpy.types.Operator):
     """Turn on the Pixelation Station tool"""
-    bl_idname = 'pixel_painter.start'; bl_label = 'Start Painting'
+    bl_idname = 'pixelation_station.start'; bl_label = 'Start Painting'
     def execute(self, c):
         two = c.area.type == 'IMAGE_EDITOR'
         if not two and c.mode != 'OBJECT': bpy.ops.object.mode_set(mode='OBJECT')
@@ -920,9 +921,9 @@ class PP_OT_start(bpy.types.Operator):
 
 # ---------------------------------------------------------------- toolbar tools
 def kmi(op, key, props=(), **mod): return (op, dict(type=key, value='PRESS', **mod), {'properties': list(props)} if props else None)
-KEYMAP = tuple([kmi('pixel_painter.stroke', 'LEFTMOUSE', [('pick', True)], alt=True), kmi('pixel_painter.stroke', 'LEFTMOUSE'), kmi('pixel_painter.stroke', 'RIGHTMOUSE', [('second', True)]), kmi('pixel_painter.swap', 'X'), kmi('pixel_painter.size', 'LEFT_BRACKET', [('by', -1)]), kmi('pixel_painter.size', 'RIGHT_BRACKET', [('by', 1)]),
-    kmi('pixel_painter.undo', 'Z', [('again', False)], ctrl=True), kmi('pixel_painter.undo', 'Z', [('again', True)], ctrl=True, shift=True), kmi('pixel_painter.undo', 'Y', [('again', True)], ctrl=True), kmi('pixel_painter.clip', 'C', [('do', 'COPY')], ctrl=True), kmi('pixel_painter.clip', 'X', [('do', 'CUT')], ctrl=True), kmi('pixel_painter.clip', 'D', [('do', 'NONE')], ctrl=True), kmi('pixel_painter.clip', 'DEL', [('do', 'CLEAR')])]
-    + [kmi('pixel_painter.set_tool', k, [('tool', t)]) for t, k in KEYS.items()])
+KEYMAP = tuple([kmi('pixelation_station.stroke', 'LEFTMOUSE', [('pick', True)], alt=True), kmi('pixelation_station.stroke', 'LEFTMOUSE'), kmi('pixelation_station.stroke', 'RIGHTMOUSE', [('second', True)]), kmi('pixelation_station.swap', 'X'), kmi('pixelation_station.size', 'LEFT_BRACKET', [('by', -1)]), kmi('pixelation_station.size', 'RIGHT_BRACKET', [('by', 1)]),
+    kmi('pixelation_station.undo', 'Z', [('again', False)], ctrl=True), kmi('pixelation_station.undo', 'Z', [('again', True)], ctrl=True, shift=True), kmi('pixelation_station.undo', 'Y', [('again', True)], ctrl=True), kmi('pixelation_station.clip', 'C', [('do', 'COPY')], ctrl=True), kmi('pixelation_station.clip', 'X', [('do', 'CUT')], ctrl=True), kmi('pixelation_station.clip', 'D', [('do', 'NONE')], ctrl=True), kmi('pixelation_station.clip', 'DEL', [('do', 'CLEAR')])]
+    + [kmi('pixelation_station.set_tool', k, [('tool', t)]) for t, k in KEYS.items()])
 def outline(pts, col, w=1.5):
     sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR'); sh.uniform_float('viewportSize', gpu.state.viewport_get()[2:]); sh.uniform_float('lineWidth', w); sh.uniform_float('color', col); L = []
     for a, b in zip(pts, pts[1:] + pts[:1]): L += [(*a[:2], 0.), (*b[:2], 0.)]
@@ -1024,19 +1025,19 @@ def cursor(c, tool, xy):
         if pts and all(k is not None for k in pts):
             pts = [(k[0] + r.x, k[1] + r.y) for k in pts]; gpu.state.blend_set('ALPHA'); outline(pts, (0, 0, 0, .8), 3.5); outline(pts, (1, 1, 1, 1), 1.5); gpu.state.blend_set('NONE')
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
-class PP_T_3d(bpy.types.WorkSpaceTool):
+class PXS_T_3d(bpy.types.WorkSpaceTool):
     bl_space_type = 'VIEW_3D'; bl_context_mode = 'OBJECT'; bl_idname = TOOL_3D; bl_label = 'Pixelation Station'; bl_description = 'Paint pixel art on the model.\nLeft: main color, right: second color, Alt: pick'; bl_icon = 'ops.gpencil.draw'; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
     @staticmethod
     def draw_cursor(c, tool, xy): cursor(c, tool, xy)
     @staticmethod
     def draw_settings(c, l, tool): header(c, l)
-class PP_T_2d(bpy.types.WorkSpaceTool):
-    bl_space_type = 'IMAGE_EDITOR'; bl_context_mode = 'PAINT'; bl_idname = TOOL_2D; bl_label = 'Pixelation Station'; bl_description = PP_T_3d.bl_description; bl_icon = PP_T_3d.bl_icon; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
+class PXS_T_2d(bpy.types.WorkSpaceTool):
+    bl_space_type = 'IMAGE_EDITOR'; bl_context_mode = 'PAINT'; bl_idname = TOOL_2D; bl_label = 'Pixelation Station'; bl_description = PXS_T_3d.bl_description; bl_icon = PXS_T_3d.bl_icon; bl_widget = None; bl_keymap = KEYMAP; bl_cursor = 'PAINT_CROSS'
     @staticmethod
     def draw_cursor(c, tool, xy): cursor(c, tool, xy)
     @staticmethod
     def draw_settings(c, l, tool): header(c, l)
-class PP_T_2dv(PP_T_2d): bl_context_mode = 'VIEW'
+class PXS_T_2dv(PXS_T_2d): bl_context_mode = 'VIEW'
 def tool_on(c, area=None):
     try: return c.workspace.tools.from_space_view3d_mode('OBJECT', create=False).idname == TOOL_3D
     except AttributeError: return False
@@ -1065,7 +1066,7 @@ def label(c, x, y):
     if symmetry.axes(p): t += '   symmetry ' + ' '.join('XYZ'[i] for i in symmetry.axes(p))
     if s.sel is not None: w.append('painting inside the selection only (Ctrl+D to clear)')
     if p.tool == 'STAMP' and stamps.pixels(p.stamp_id, p) is None: w.append('choose a stamp in the Stamps tab')
-    L = s.img.pixel_painter.layers
+    L = s.img.pixelation_station.layers
     if len(L):
         it = s.item()
         if it.locked: w.append('layer is locked')
@@ -1091,11 +1092,11 @@ def draw_2d():
 
 # ---------------------------------------------------------------- interface
 def header(c, l):
-    p = P(c); l.prop(p, 'tool', text=''); r = l.row(align=True); r.scale_x = .5; r.prop(p, 'main', text=''); r.prop(p, 'second', text=''); l.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); l.prop(p, 'size'); l.prop(p, 'pattern', text='')
+    p = P(c); l.prop(p, 'tool', text=''); r = l.row(align=True); r.scale_x = .5; r.prop(p, 'main', text=''); r.prop(p, 'second', text=''); l.operator('pixelation_station.swap', text='', icon='UV_SYNC_SELECT'); l.prop(p, 'size'); l.prop(p, 'pattern', text='')
     if p.tool == 'NORMAL' or normal_stamp(p):
         l.prop(p, 'bump')
-        if c.area.type == 'VIEW_3D': l.operator('pixel_painter.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
-class PP_UL_layers(bpy.types.UIList):
+        if c.area.type == 'VIEW_3D': l.operator('pixelation_station.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
+class PXS_UL_layers(bpy.types.UIList):
     def draw_item(self, c, l, data, it, ic, ad, an): r = l.row(align=True); r.prop(it, 'visible', text='', emboss=False, icon='HIDE_OFF' if it.visible else 'HIDE_ON'); r.prop(it, 'name', text='', emboss=False); r.prop(it, 'locked', text='', emboss=False, icon='LOCKED' if it.locked else 'UNLOCKED')
     def filter_items(self, c, data, prop): n = len(getattr(data, prop)); return [], [n - 1 - i for i in range(n)]
 class Panel: bl_region_type = 'UI'; bl_category = 'Pixelation Station'
@@ -1115,14 +1116,14 @@ def ui_relief(l, p):
 def ui_main(self, c):
     l = self.layout; p = P(c); s = session.S; ob, node, img = active_canvas(c)
     if c.area.type == 'IMAGE_EDITOR' and c.space_data.image: img = c.space_data.image
-    if img and img.pixel_painter.stamp_on: stamps.ui_canvas(l, img); return
-    r = l.row(); r.scale_y = 1.4; r.operator('pixel_painter.start', icon='BRUSH_DATA')
+    if img and img.pixelation_station.stamp_on: stamps.ui_canvas(l, img); return
+    r = l.row(); r.scale_y = 1.4; r.operator('pixelation_station.start', icon='BRUSH_DATA')
     if img: l.label(text='%s   %d x %d' % (img.name, *img.size), icon='TEXTURE')
     else: l.label(text='No color texture on this object', icon='INFO')
-    r = l.row(align=True); r.operator('pixel_painter.setup', icon='MOD_UVPROJECT'); r.operator('pixel_painter.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
-    r = l.row(align=True); r.operator('pixel_painter.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
+    r = l.row(align=True); r.operator('pixelation_station.setup', icon='MOD_UVPROJECT'); r.operator('pixelation_station.save_png', text='Save PNG' + (' *' if s and s.unsaved else ''), icon='FILE_TICK')
+    r = l.row(align=True); r.operator('pixelation_station.flat_view', icon='SHADING_TEXTURE'); r.prop(p, 'grid', toggle=True, icon='GRID')
 def ui_uv(self, c):
-    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixel_painter.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixel_painter.unwrap', icon='UV'); r = l.row(align=True); r.operator('pixel_painter.auto_seams', icon='EDGESEL'); r.operator('pixel_painter.line_up', icon='MOD_LATTICE')
+    l = self.layout; s = session.S; r = l.row(align=True); r.scale_y = 1.2; r.operator_menu_enum('pixelation_station.snap_uvs', 'how', text='Snap to Grid', icon='SNAP_GRID'); r.operator('pixelation_station.unwrap', icon='UV'); r = l.row(align=True); r.operator('pixelation_station.auto_seams', icon='EDGESEL'); r.operator('pixelation_station.line_up', icon='MOD_LATTICE')
     if s and s.grid_share is not None and s.ob and s.ob == c.active_object: l.label(text='%d%% of UV corners on the grid' % (s.grid_share * 100), icon='CHECKMARK' if s.grid_share > .995 else 'INFO')
     if c.area.type == 'IMAGE_EDITOR' and c.mode == 'EDIT_MESH': l.prop(c.space_data.uv_editor, 'pixel_round_mode', text='While moving UVs')
 def ui_brush(self, c):
@@ -1143,35 +1144,35 @@ def ui_brush(self, c):
     if t in {'RECT', 'ELLIPSE'}: l.prop(p, 'filled')
     if t == 'FILL': l.prop(p, 'fill', text=''); l.prop(p, 'tol')
     if t == 'SHADE': l.label(text='Left: lighter   Right: darker'); l.label(text='Stops at the ends of a color family')
-    if t == 'NORMAL': l.operator('pixel_painter.stamp_normals', icon='IMAGE_DATA')
+    if t == 'NORMAL': l.operator('pixelation_station.stamp_normals', icon='IMAGE_DATA')
     if t == 'NORMAL' or normal_stamp(p):
         l.label(text='Left: raise   Right: press in')
         if flat_now(c): l.label(text='Normals do not show in this view', icon='INFO')
-        if c.area.type == 'VIEW_3D': l.operator('pixel_painter.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
-    if t == 'STAMP': l.popover('PP_PT_pick', text=stamps.label(p.stamp_id), icon_value=stamps.icon(p.stamp_id, p)); r = l.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
+        if c.area.type == 'VIEW_3D': l.operator('pixelation_station.see_normals', icon='SHADING_RENDERED', depress=clay(c.space_data.shading))
+    if t == 'STAMP': l.popover('PXS_PT_pick', text=stamps.label(p.stamp_id), icon_value=stamps.icon(p.stamp_id, p)); r = l.row(align=True); r.prop(p, 'rot'); r.prop(p, 'flip', toggle=True)
     if t == 'SELECT':
         r = l.row(align=True)
-        for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixel_painter.clip', text=n).do = d
-        q = l.row(); q.scale_y = 1.2; q.enabled = bool(session.S and session.S.sel is not None); q.operator('pixel_painter.stamp_select', icon='IMAGE_DATA')
+        for d, n in (('COPY', 'Copy'), ('CUT', 'Cut'), ('CLEAR', 'Clear'), ('NONE', 'Deselect')): r.operator('pixelation_station.clip', text=n).do = d
+        q = l.row(); q.scale_y = 1.2; q.enabled = bool(session.S and session.S.sel is not None); q.operator('pixelation_station.stamp_select', icon='IMAGE_DATA')
     ui_symmetry(l, p, c); l.prop(p, 'stay'); l.prop(p, 'inside'); l.prop(p, 'lock_alpha')
 def ui_color(self, c):
-    l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixel_painter.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
+    l = self.layout; p = P(c); r = l.row(align=True); r.scale_y = 1.4; r.prop(p, 'main', text=''); r.operator('pixelation_station.swap', text='', icon='UV_SYNC_SELECT'); r.prop(p, 'second', text=''); g = l.grid_flow(row_major=True, columns=max(p.ramp, 2) if p.ramp > 4 else p.ramp * 2, even_columns=True, even_rows=True, align=True)
     on = chosen(p)
-    for i, k in enumerate(p.palette): g.operator('pixel_painter.swatch', text='', icon_value=icon(k.color), emboss=i == on, depress=i == on).i = i
-    l.prop(p, 'ramp'); r = l.row(align=True); r.operator('pixel_painter.palette', text='Add', icon='ADD').do = 'ADD'; q = r.row(align=True); q.enabled = on >= 0; q.operator('pixel_painter.palette', text='Remove', icon='REMOVE').do = 'DEL'
-    l.operator('pixel_painter.palette', text='From texture').do = 'IMAGE'
-    r = l.row(align=True); r.operator('pixel_painter.palette', text='Truck').do = 'TRUCK'; r.operator('pixel_painter.palette', text='Greys').do = 'GREYS'; r.operator('pixel_painter.palette', text='Clear').do = 'CLEAR'
-    r = l.row(align=True); r.operator('pixel_painter.load_palette', text='Load'); r.operator('pixel_painter.save_palette', text='Save')
+    for i, k in enumerate(p.palette): g.operator('pixelation_station.swatch', text='', icon_value=icon(k.color), emboss=i == on, depress=i == on).i = i
+    l.prop(p, 'ramp'); r = l.row(align=True); r.operator('pixelation_station.palette', text='Add', icon='ADD').do = 'ADD'; q = r.row(align=True); q.enabled = on >= 0; q.operator('pixelation_station.palette', text='Remove', icon='REMOVE').do = 'DEL'
+    l.operator('pixelation_station.palette', text='From texture').do = 'IMAGE'
+    r = l.row(align=True); r.operator('pixelation_station.palette', text='Truck').do = 'TRUCK'; r.operator('pixelation_station.palette', text='Greys').do = 'GREYS'; r.operator('pixelation_station.palette', text='Clear').do = 'CLEAR'
+    r = l.row(align=True); r.operator('pixelation_station.load_palette', text='Load'); r.operator('pixelation_station.save_palette', text='Save')
 def ui_layers(self, c):
     l = self.layout; s = session.S
     if s is None or s.img is None: l.label(text='Press Start Painting first'); return
-    q = s.img.pixel_painter; r = l.row(); r.template_list('PP_UL_layers', '', q, 'layers', q, 'active', rows=4); k = r.column(align=True)
-    for d, i in (('ADD', 'ADD'), ('DEL', 'REMOVE'), ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN'), ('COPY', 'DUPLICATE'), ('MERGE', 'TRIA_DOWN_BAR')): k.operator('pixel_painter.layer', text='', icon=i).do = d
+    q = s.img.pixelation_station; r = l.row(); r.template_list('PXS_UL_layers', '', q, 'layers', q, 'active', rows=4); k = r.column(align=True)
+    for d, i in (('ADD', 'ADD'), ('DEL', 'REMOVE'), ('UP', 'TRIA_UP'), ('DOWN', 'TRIA_DOWN'), ('COPY', 'DUPLICATE'), ('MERGE', 'TRIA_DOWN_BAR')): k.operator('pixelation_station.layer', text='', icon=i).do = d
     if 0 <= q.active < len(q.layers): it = q.layers[q.active]; r = l.row(align=True); r.prop(it, 'mode', text=''); r.prop(it, 'opacity', text='')
 UI = []
 for sp, tag in (('VIEW_3D', 'V'), ('IMAGE_EDITOR', 'I')):
     for n, lab, fn in (('main', ('Pixelation Station  ' + VERSION).strip(), ui_main), ('uv', 'UVs', ui_uv), ('brush', 'Brush', ui_brush), ('color', 'Colors', ui_color), ('layers', 'Layers', ui_layers)):
-        UI.append(type('PP_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PP_PT_%s_%s' % (n, tag), 'draw': fn, **({'poll': classmethod(lambda cls, c: stamps.canvas_here(c) is None)} if n == 'uv' else {})}))
+        UI.append(type('PXS_PT_%s_%s' % (n, tag), (Panel, bpy.types.Panel), {'bl_label': lab, 'bl_space_type': sp, 'bl_idname': 'PXS_PT_%s_%s' % (n, tag), 'draw': fn, **({'poll': classmethod(lambda cls, c: stamps.canvas_here(c) is None)} if n == 'uv' else {})}))
 
 # ---------------------------------------------------------------- keeping work safe
 @persistent
@@ -1183,7 +1184,7 @@ def on_load_pre(*a):
     forget(); GRID[:] = [None, None]
 @persistent
 def on_load(*a):
-    forget(); default_palette(); session.COUNT[0] = max([session.COUNT[0]] + [sc.pixel_painter.step for sc in bpy.data.scenes])
+    forget(); take_over(); default_palette(); session.COUNT[0] = max([session.COUNT[0]] + [sc.pixelation_station.step for sc in bpy.data.scenes])
 @persistent
 def on_undo(*a): follow(False)
 @persistent
@@ -1206,7 +1207,7 @@ def follow(again):
     except Exception: ERR.append(traceback.format_exc()); del ERR[:-5]
 def default_palette():
     for sc in bpy.data.scenes:
-        if not len(sc.pixel_painter.palette): set_palette(sc.pixel_painter, core.parse_palette(TRUCK))
+        if not len(sc.pixelation_station.palette): set_palette(sc.pixelation_station, core.parse_palette(TRUCK))
 KEPT = [0.]
 def keeper():
     """every so often put finished strokes into the .blend data, so auto-save includes them"""
@@ -1216,18 +1217,26 @@ def keeper():
     try: store_all()
     except Exception: ERR.append(traceback.format_exc())
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
-def first(): default_palette()
+def take_over():
+    """data, stamps and tool from the time this was called Pixel Painter"""
+    for f in (legacy.move, legacy.tools):
+        try: f()
+        except Exception: ERR.append(traceback.format_exc()); print('Pixelation Station:', ERR[-1])
+def first():
+    try: legacy.retire()
+    except Exception: ERR.append(traceback.format_exc())
+    take_over(); default_palette(); stamps.load(True); redraw()
 
-CLASSES = [PP_Color, PP_Ref, PP_Layer, PP_Image, PP_Scene, PP_OT_stroke, PP_OT_tool, PP_OT_undo, PP_OT_size, PP_OT_swap, PP_OT_swatch, PP_OT_palette, PP_OT_load, PP_OT_save_pal, PP_OT_clip, PP_OT_layer, PP_OT_setup, PP_OT_snap, PP_OT_unwrap, PP_OT_seams, PP_OT_flow, PP_OT_save, PP_OT_flat, PP_OT_see, PP_OT_stamp_normals, PP_OT_start, PP_UL_layers] + UI + stamps.CLASSES
+CLASSES = [PXS_Color, PXS_Ref, PXS_Layer, PXS_Image, PXS_Scene, PXS_OT_stroke, PXS_OT_tool, PXS_OT_undo, PXS_OT_size, PXS_OT_swap, PXS_OT_swatch, PXS_OT_palette, PXS_OT_load, PXS_OT_save_pal, PXS_OT_clip, PXS_OT_layer, PXS_OT_setup, PXS_OT_snap, PXS_OT_unwrap, PXS_OT_seams, PXS_OT_flow, PXS_OT_save, PXS_OT_flat, PXS_OT_see, PXS_OT_stamp_normals, PXS_OT_start, PXS_UL_layers] + UI + stamps.CLASSES
 HANDLERS = [(bpy.app.handlers.save_pre, on_save), (bpy.app.handlers.load_pre, on_load_pre), (bpy.app.handlers.load_post, on_load), (bpy.app.handlers.undo_post, on_undo), (bpy.app.handlers.redo_post, on_redo)]
 DRAW = []
 def register():
     global icons
     import bpy.utils.previews; icons = bpy.utils.previews.new()
     for k in CLASSES: bpy.utils.register_class(k)
-    bpy.types.Image.pixel_painter = PointerProperty(type=PP_Image); bpy.types.Scene.pixel_painter = PointerProperty(type=PP_Scene)
+    bpy.types.Image.pixelation_station = PointerProperty(type=PXS_Image); bpy.types.Scene.pixelation_station = PointerProperty(type=PXS_Scene)
     if not bpy.app.background:
-        for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.register_tool(t, separator=True)
+        for t in (PXS_T_3d, PXS_T_2d, PXS_T_2dv): bpy.utils.register_tool(t, separator=True)
         DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_3d, (), 'WINDOW', 'POST_VIEW'))); DRAW.append((bpy.types.SpaceView3D, bpy.types.SpaceView3D.draw_handler_add(draw_label, (), 'WINDOW', 'POST_PIXEL'))); DRAW.append((bpy.types.SpaceImageEditor, bpy.types.SpaceImageEditor.draw_handler_add(draw_2d, (), 'WINDOW', 'POST_PIXEL')))
         for sp, f in ((bpy.types.SpaceView3D, stamps.draw_hover), (bpy.types.SpaceImageEditor, stamps.draw_canvas), (bpy.types.SpaceImageEditor, stamps.draw_hover)): DRAW.append((sp, sp.draw_handler_add(f, (), 'WINDOW', 'POST_PIXEL')))
     for h, f in HANDLERS: h.append(f)
@@ -1244,7 +1253,7 @@ def unregister():
     for sp, d in DRAW: sp.draw_handler_remove(d, 'WINDOW')
     DRAW.clear(); stamps.stop()
     if not bpy.app.background:
-        for t in (PP_T_3d, PP_T_2d, PP_T_2dv): bpy.utils.unregister_tool(t)
-    del bpy.types.Image.pixel_painter; del bpy.types.Scene.pixel_painter
+        for t in (PXS_T_3d, PXS_T_2d, PXS_T_2dv): bpy.utils.unregister_tool(t)
+    del bpy.types.Image.pixelation_station; del bpy.types.Scene.pixelation_station
     for k in reversed(CLASSES): bpy.utils.unregister_class(k)
     bpy.utils.previews.remove(icons)
