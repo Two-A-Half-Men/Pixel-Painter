@@ -2,7 +2,7 @@
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.11.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Changelog](CHANGELOG.md)
+**Current version: 0.11.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
@@ -22,6 +22,106 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 2. If it already has a texture, press **Start Painting**. If not, press **Quick Setup** first: it makes pixel-aligned UVs, a texture and a material.
 3. Press **Flat View** to see the colors without lighting.
 4. Press **Save PNG** to write the texture for your game engine.
+
+## Guide: where to use each feature
+
+### Step 1: pick how to unwrap
+
+This matters most for how clean your pixels look. The checkered squares below are single texture pixels.
+
+![Box with Flat areas, monkey head with Auto Seams, ring with Follow the faces](docs/unwrap-modes.png)
+
+| Your model | Use | Examples |
+|---|---|---|
+| Flat sides and hard corners | **Pixel Unwrap** > **Flat areas** | Crates, trucks, buildings, doors, consoles, plain cylinders |
+| Neat rows of four-sided faces | **Pixel Unwrap** > **Follow the faces** | Rings, tires, bent pipes, hoses, balls |
+| Round with no clear rows | **Auto Seams**, then **Pixel Unwrap** > **My seams** | Heads, creatures, rocks, helmets |
+| Flat panels with dents or folds | **Flat areas**, then **Line Up Pixels** | Wrecked cars, bent sheet metal, crumpled roofs |
+
+The wrong choice is easy to spot: the pixels look shuffled. The same ring, unwrapped two ways:
+
+![Ring with Flat areas next to the same ring with Follow the faces](docs/wrong-mode.png)
+
+If the model has no texture yet, **Quick Setup** makes one and unwraps by flat areas or by following the faces. For heads and creatures, run Auto Seams and Pixel Unwrap after it.
+
+### Step 2: pick the unwrap settings
+
+| Setting | Choose | When |
+|---|---|---|
+| **Pixels per meter** | The same number on every model | Always, so pixels are the same size across your game. 12 is chunky; 32 or more is finer |
+| **Pixel size** | **Fit whole pixels** | Boxes and panels: edges end cleanly on a pixel |
+| | **Exact size** | Models that must match others exactly. Edges may cut through a pixel |
+| **Middle** | **Between two pixels** | Faces and vehicles you paint with symmetry |
+| | **Through a pixel** | You want a stripe or nose line one pixel wide down the center |
+| **Aim for** (Auto Seams) | **Balanced** | Most models |
+| | **Even pixels** | Pixel size matters more than a few extra cuts |
+| | **Long lines** | You want as few breaks as possible and can accept stretched pixels |
+
+Dents are the job of **Line Up Pixels**. It makes the rows run straight through them:
+
+![Dented panel before and after Line Up Pixels](docs/line-up.png)
+
+### Step 3: paint
+
+| I want to... | Use | Example |
+|---|---|---|
+| Block in the base colors | **Fill**, whole piece | One click per truck panel |
+| Draw panel lines and trim | **Line** and **Rectangle** | Door outlines, window frames |
+| Add shadows and highlights | **Shade** | Darken under a ledge, brighten a top edge |
+| Add rust, dirt or wear | **Pencil** with a dot pattern, on its own layer | 25% dots around the wheel arches |
+| Make bolts, rivets or grooves look deep | **Normal** | Press in panel gaps, raise bolt heads |
+| Repeat a detail | **Stamp** | Vents, warning signs, bolted plates |
+| Raise a detail without coloring it | **Normal** > **Use a Stamp** | An embossed logo |
+| Make something shiny or metal | **Roughness** and **Metallic** sliders | Chrome trim, wet paint, bare steel |
+| Make something glow | **Emission** slider | Headlights, screens, warning lights |
+| Paint both sides at once | **Symmetry** X, Y or Z | Faces, vehicles, armor |
+| Keep a stroke off nearby objects | **Stay on this piece** | Painting a door without touching the frame |
+| Keep a stroke inside one panel | **Stop at panel edges** | Coloring up to a seam |
+| Recolor what is already painted | **Lock transparency** | Changing the color of a decal |
+
+### Step 4: use layers for things you may change
+
+- **Base:** the main colors.
+- **Dirt or damage:** above Base, so you can fade or hide it.
+- **Decals:** signs and markings, easy to swap for another version.
+- **Lights:** glow on its own layer, so you can hide it to get an unlit version.
+
+Each layer keeps its own roughness, metallic, emission and normals. Hide a layer and all of it goes away.
+
+### Example: a sci-fi truck
+
+1. **Quick Setup** at 12 pixels per meter, with **Follow the faces** off.
+2. **Line Up Pixels** on the dented parts only: select those faces in Edit Mode first.
+3. **Fill** the panels, then draw the trim with **Line** and **Rectangle**.
+4. **Normal** brush for panel gaps, and the bolt stamp for rivets.
+5. A new layer for the biohazard **Stamp**.
+6. A new layer for the headlights, with **Emission** up.
+7. A new layer for grime, using the pencil with 25% dots.
+8. **Show Normals** to check the relief, then **Save PNG**.
+
+### Example: a creature head
+
+1. **Quick Setup**, then **Auto Seams** on **Balanced**.
+2. **Pixel Unwrap** with **My seams** and **Middle** on **Between two pixels**.
+3. Turn on **Symmetry X** and paint the eyes, brows and mouth.
+4. Turn symmetry off for scars and spots, so the face doesn't look copied.
+
+### Example: a tire or a pipe
+
+1. **Quick Setup** with **Follow the faces** on. It turns itself on for models made of neat rows.
+2. Draw straight around it with **Line**. The rows are already lined up.
+3. **Normal** brush for the tread.
+
+### If something looks wrong
+
+| You see | Try |
+|---|---|
+| Pixels look shuffled or broken up | Another choice under **Pieces** (step 1) |
+| Pixels drift diagonally around a ring | **Follow the faces** |
+| Some pixels are badly stretched | **Auto Seams** with **Even pixels** instead of Follow the faces |
+| The grid is off center | **Middle** > **Between two pixels**, with My seams or Follow the faces |
+| Auto Seams makes lots of tiny pieces | Some faces are flipped. In Edit Mode, select all and press **Shift+N** |
+| Roughness, glow or relief don't show | Turn off **Flat View** and use Material Preview or Rendered |
 
 ## Features
 
@@ -115,7 +215,7 @@ If your browser unzips downloads by itself, turn that off or use the zip from th
 - **Pixel size** when unwrapping: *Exact size* gives every pixel exactly the pixels per meter you type; *Fit whole pixels* stretches each piece a little for clean edges
 - **Follow the faces**: for rings, tubes, balls and other models made of neat rows of four-sided faces. Pixels run straight along the rows; they get a little narrower where the model does, like on the inside of a ring
 - **Auto Seams** marks good seams for you on round and odd shapes (up to 20,000 faces): few cuts, away from the front, mirrored on symmetric models. Then use Pixel Unwrap with *My seams*
-- **Middle** when unwrapping with *My seams*: the center line of a symmetric model lands exactly between two pixels, or through one, and both sides get mirrored grids
+- **Middle** when unwrapping with *My seams* or *Follow the faces*: the center line of a symmetric model lands exactly between two pixels, or through one, and both sides get mirrored grids
 - **Line Up Pixels** makes rows and columns run straight across dents and folds: bent areas become one connected piece with whole pixels in every patch, while flat pieces keep every pixel. Works on all bent areas, or only the selected faces in Edit Mode, and your painting, layers and maps move along
 - **Pixel Unwrap** lays a model out on the pixel grid by flat areas or along your marked seams, at the pixels per meter you choose
 - Pixel Unwrap can move your painting, layers and the normal, ORM and emissive maps to the new UVs. They go into new textures; the old ones stay in the file
@@ -158,10 +258,10 @@ Curves, layer masks and groups, dragging a selection to move it, UDIM textures, 
 
 ## Building the zip
 
-From the `pixel_painter` folder:
+From this folder:
 
 ```
-blender --command extension build --output-dir ../dist
+blender --command extension build --output-dir dist
 ```
 
 ## License

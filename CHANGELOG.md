@@ -5,6 +5,8 @@ All notable changes to Pixel Painter are listed here, newest first. Format based
 When you release an update: raise `version` in `pixel_painter/blender_manifest.toml`, add a section here, and put the new zip in `dist/`.
 
 ## [Unreleased]
+### Added
+- README: a guide with examples of where to use each feature
 
 ## [0.11.0] - 2026-12-22
 ### Added
