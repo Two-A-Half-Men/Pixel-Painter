@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""This add-on was called Pixel Painter (id: pixel_painter) up to version 0.12. Files painted with it, its stamps and the old add-on itself are taken over here."""
+"""Files painted with versions before 0.13, their stamps and the old install itself are taken over here. OLD is the ID those files store their layers under: do not change it."""
 import bpy, os, shutil, sys
 from . import session
 

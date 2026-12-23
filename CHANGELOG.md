@@ -6,15 +6,19 @@ When you release an update: raise `version` in `blender_manifest.toml`, add a se
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-22
+### Changed
+- Removed the add-on's former name from the text
+
 ## [0.13.0] - 2026-12-22
 ### Changed
-- The internal ID is now `pixelation_station` too (was `pixel_painter`). For scripts: operators are `bpy.ops.pixelation_station.*`, properties are `image.pixelation_station` and `scene.pixelation_station`
+- The internal ID is now `pixelation_station`. For scripts: operators are `bpy.ops.pixelation_station.*`, properties are `image.pixelation_station` and `scene.pixelation_station`
 ### Added
-- Takes over from Pixel Painter: switches the old add-on off, copies your stamps, and moves layers, maps and settings when an older file is opened or a model is appended from one
+- Takes over from older versions: switches the old install off, copies your stamps, and moves layers, maps and settings when an older file is opened or a model is appended from one
 
 ## [0.12.0] - 2026-12-22
 ### Changed
-- New name: Pixel Painter is now Pixelation Station. It installs over Pixel Painter and keeps layers, stamps and settings
+- New name: Pixelation Station. Keeps layers, stamps and settings
 ### Added
 - README: a guide with examples of where to use each feature
 

@@ -80,7 +80,7 @@ def problem(img):
 
 def attach(img, ob, node=None, check=True):
     """the session of a texture, looking at one of the objects that use it"""
-    if legacy.group(img) is not None: legacy.move()                                                # appended from a file painted with Pixel Painter
+    if legacy.group(img) is not None: legacy.move()                                                # appended from a file painted with an older version
     if node and node.interpolation != 'Closest' and not node.id_data.library: node.interpolation = 'Closest'
     session.settle(); s = session.POOL.get(img.name)
     if s is not None and s.img != img: s = None
@@ -1218,7 +1218,7 @@ def keeper():
     except Exception: ERR.append(traceback.format_exc())
     return 20. if s is None or s.W * s.H <= 1 << 20 else 60.
 def take_over():
-    """data, stamps and tool from the time this was called Pixel Painter"""
+    """data, stamps and tool from versions before 0.13"""
     for f in (legacy.move, legacy.tools):
         try: f()
         except Exception: ERR.append(traceback.format_exc()); print('Pixelation Station:', ERR[-1])

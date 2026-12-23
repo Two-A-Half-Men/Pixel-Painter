@@ -6,17 +6,15 @@ Pixelation Station is free, and tips of any size support its development. They'r
 
 A Blender add-on for painting pixel art textures directly on low-poly models. Every brush pixel is one texture pixel, with no blur and no soft edges.
 
-**Current version: 0.13.0** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
+**Current version: 0.13.1** | Blender 4.2 or newer (tested in 4.2, 5.1 and 5.3.1) | [Guide](#guide-where-to-use-each-feature) | [Changelog](CHANGELOG.md)
 
 ## Install
 
-1. Download [`dist/pixelation_station-0.13.0.zip`](dist/pixelation_station-0.13.0.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
+1. Download [`dist/pixelation_station-0.13.1.zip`](dist/pixelation_station-0.13.1.zip), or use **Code > Download ZIP** on this page. Don't unzip it.
 2. Drag the zip from your Downloads folder into the Blender window and confirm with **OK**.
 3. In the 3D View press **N** and open the **Pixelation Station** tab.
 
 The version you have is shown at the top of the Pixelation Station and Stamps tabs.
-
-**Coming from Pixel Painter?** That was this add-on's name up to version 0.11.0. Install Pixelation Station the same way. It switches the old add-on off and takes over your stamps, and files you painted before get their layers moved over when you open them. Save such a file once to keep it that way; after that, the old add-on can't read its layers. You can then uninstall Pixel Painter in **Edit > Preferences > Add-ons**.
 
 Updating works the same way: drop the new zip into Blender. Your painting, layers and stamps stay; the undo history starts fresh.
 
